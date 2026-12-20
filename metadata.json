@@ -1,0 +1,6 @@
+{
+  "name": "Pen Battle 3D",
+  "description": "A realistic 3D Indian school classroom pen-flick battle game built with Three.js.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
