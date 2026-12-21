@@ -13,6 +13,7 @@ import {
 } from './data/pens';
 import { soundEngine } from './game/audio';
 import { PenBattleEngine } from './game/gameEngine';
+import type { CharacterLoadStatus } from './game/studentBuilder';
 import { loadSaveData, persistSaveData, resetSaveData } from './game/storage';
 import type {
   ActiveModal,
@@ -71,6 +72,13 @@ export default function App() {
   });
   const [isEntered, setIsEntered] = useState(false);
   const [victory, setVictory] = useState<VictorySummary | null>(null);
+  const [charStatus, setCharStatus] = useState<CharacterLoadStatus>({
+    loading: true,
+    progress: 0,
+    playerLoaded: false,
+    opponentLoaded: false,
+    error: null,
+  });
   const rewardedBattleIdsRef = useRef<Set<number>>(new Set());
   const saveRef = useRef<SaveData>(save);
 
@@ -150,6 +158,9 @@ export default function App() {
         },
         onIntroProgress: (snap) => {
           setIntroState(snap);
+        },
+        onCharactersStatus: (status) => {
+          setCharStatus(status);
         },
         onMatchComplete: (battleId, winner, playerScore, opponentScore) => {
           // Guard strictly so rewards can only be granted once per completed battle
@@ -453,6 +464,31 @@ export default function App() {
         className="absolute inset-0 h-full w-full"
         aria-label="Pen Battle 3D Classroom Viewport"
       />
+
+      {/* Clear non-blocking GLB character loading / error status */}
+      {charStatus.loading && (
+        <div
+          className="pointer-events-none fixed left-1/2 top-3 z-40 -translate-x-1/2 rounded-full border border-amber-300/60 bg-[rgba(15,20,32,0.9)] px-4 py-1.5 text-xs font-semibold tracking-wide text-amber-100 shadow-lg"
+          role="status"
+          aria-live="polite"
+        >
+          Loading 3D characters… {charStatus.progress}%
+        </div>
+      )}
+      {charStatus.error && (
+        <div
+          className="fixed left-1/2 top-3 z-50 flex max-w-[92vw] -translate-x-1/2 items-center gap-3 rounded-xl border border-red-400/80 bg-[rgba(45,10,14,0.95)] px-4 py-2 text-xs text-red-100 shadow-xl"
+          role="alert"
+        >
+          <span className="truncate">{charStatus.error}</span>
+          <button
+            onClick={() => engineRef.current?.retryCharacterLoad()}
+            className="shrink-0 rounded-md bg-red-500 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-red-400 active:scale-95"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Full-screen Animated 3D Cinematic Intro */}
       {showIntro && (

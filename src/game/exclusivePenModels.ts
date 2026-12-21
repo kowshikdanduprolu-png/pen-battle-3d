@@ -194,7 +194,7 @@ export function buildExclusivePenMesh(spec: PenSpec): BuiltExclusivePen {
   const bodyMat = track(
     new THREE.MeshPhysicalMaterial({
       color: decalTex ? 0xffffff : spec.bodyColor,
-      map: decalTex ?? undefined,
+      ...(decalTex ? { map: decalTex } : {}),
       roughness: spec.roughness,
       metalness: spec.metalness,
       clearcoat: 0.88,

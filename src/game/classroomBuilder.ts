@@ -380,10 +380,27 @@ export function buildClassroom(maxAnisotropy: number, isSoftwareGl: boolean): Cl
   createSchoolBench(2.45, -1.05, -0.03);
   createSchoolBench(3.35, -2.95, -0.04);
 
-  // Opponent's wooden bench (behind the main desk where opponent sits)
-  const oppSeat = new THREE.Mesh(track(new THREE.BoxGeometry(1.5, 0.045, 0.42)), benchMat);
-  oppSeat.position.set(0.35, 0.44, -1.16);
-  group.add(oppSeat);
+  // Opponent's & player's wooden benches (aligned directly under both seated GLB students)
+  const buildSeatBench = (bx: number, bz: number, rotY: number) => {
+    const sg = new THREE.Group();
+    const plank = new THREE.Mesh(track(new THREE.BoxGeometry(0.92, 0.045, 0.40)), benchMat);
+    plank.position.set(0, 0.44, 0);
+    plank.castShadow = !isSoftwareGl;
+    plank.receiveShadow = true;
+    sg.add(plank);
+    [-0.36, 0.36].forEach((lx) => {
+      const legF = new THREE.Mesh(track(new THREE.BoxGeometry(0.045, 0.43, 0.045)), benchMetalMat);
+      legF.position.set(lx, 0.215, 0.14);
+      const legB = new THREE.Mesh(track(new THREE.BoxGeometry(0.045, 0.43, 0.045)), benchMetalMat);
+      legB.position.set(lx, 0.215, -0.14);
+      sg.add(legF, legB);
+    });
+    sg.position.set(bx, 0, bz);
+    sg.rotation.y = rotY;
+    group.add(sg);
+  };
+  buildSeatBench(0.24, -0.92, -0.14);
+  buildSeatBench(-0.74, 0.90, Math.PI - 0.36);
 
   // ------------------------------------------------------------------
   // 6. CLASSROOM PROPS: Potted Plant, Black Backpack, Blue Globe

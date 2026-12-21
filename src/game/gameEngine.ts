@@ -21,7 +21,7 @@ import {
   type PenBody,
   stepDeskPhysics,
 } from './physics';
-import { buildStudents } from './studentBuilder';
+import { buildStudents, type CharacterLoadStatus } from './studentBuilder';
 import { createContactShadowTexture } from './textures';
 
 export interface IntroStateSnapshot {
@@ -35,6 +35,7 @@ export interface EngineCallbacks {
   onScoreAwarded: (who: TurnOwner, points: number, xpGain: number, coinGain: number) => void;
   onStatEvent: (event: 'shot' | 'hit' | 'knockoff' | 'selfFall') => void;
   onIntroProgress?: (snapshot: IntroStateSnapshot) => void;
+  onCharactersStatus?: (status: CharacterLoadStatus) => void;
   onMatchComplete?: (
     battleId: number,
     winner: TurnOwner,
@@ -48,8 +49,8 @@ const MATCH_WIN_SCORE = 30;
 const CAMERA_PRESETS: Record<CameraPreset, { pos: THREE.Vector3; target: THREE.Vector3 }> = {
   // Matches Image 1 iconic over-the-shoulder sunlit classroom view!
   match: {
-    pos: new THREE.Vector3(-0.82, 1.38, 1.88),
-    target: new THREE.Vector3(0.08, 0.94, -0.28),
+    pos: new THREE.Vector3(-0.34, 1.48, 2.08),
+    target: new THREE.Vector3(-0.04, 0.94, -0.22),
   },
   // Clean elevated tactical view for precise aiming
   overview: {
@@ -85,6 +86,17 @@ export class PenBattleEngine {
   private camera: THREE.PerspectiveCamera;
   private controls: OrbitControls;
   private isSoftwareGl: boolean;
+  private isMobile: boolean;
+  private previewScene: THREE.Scene;
+  private previewCamera: THREE.PerspectiveCamera;
+  private previewPen: BuiltPen | null = null;
+  private previewPenId: PenId | null = null;
+  private previewPedestalRingMat: THREE.MeshBasicMaterial;
+  private previewGlowLight: THREE.PointLight;
+  private previewDiscGeo: THREE.CylinderGeometry;
+  private previewDiscMat: THREE.MeshStandardMaterial;
+  private previewRingGeo: THREE.TorusGeometry;
+  private envRT: THREE.WebGLRenderTarget | null = null;
 
   private classroom: ReturnType<typeof buildClassroom>;
   private students: ReturnType<typeof buildStudents>;
@@ -154,10 +166,6 @@ export class PenBattleEngine {
   } | null = null;
   private celebratingWinner: TurnOwner | null = null;
   private celebrateTimer = 0;
-  private playerBaseRightArmRot = new THREE.Euler();
-  private oppBaseRightArmRot = new THREE.Euler();
-  private playerBaseLeftArmRot = new THREE.Euler();
-  private oppBaseLeftArmRot = new THREE.Euler();
   private oppBlinkTimer = 2.1;
   private oppBlinkElapsed = -1;
   private playerBlinkTimer = 3.4;
@@ -242,20 +250,28 @@ export class PenBattleEngine {
     soundEngine.setEnabled(initial.soundEnabled);
 
     this.isSoftwareGl = detectSoftwareWebGL();
+    this.isMobile =
+      /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+      Math.min(window.innerWidth, window.innerHeight) < 768;
     const forcePerf = initial.graphics === 'performance';
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl && !forcePerf,
-      powerPreference: 'high-performance',
+      // Disable MSAA on mobile phones to cut framebuffer VRAM by ~4x on Android Chrome
+      antialias: !this.isSoftwareGl && !forcePerf && !this.isMobile,
+      powerPreference: this.isMobile ? 'default' : 'high-performance',
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 0.92;
     this.renderer.setPixelRatio(
-      this.isSoftwareGl || forcePerf ? 1 : Math.min(window.devicePixelRatio || 1, 2)
+      this.isSoftwareGl || forcePerf
+        ? 1
+        : this.isMobile
+          ? Math.min(window.devicePixelRatio || 1, 1.25)
+          : Math.min(window.devicePixelRatio || 1, 2)
     );
     this.renderer.shadowMap.enabled = !this.isSoftwareGl && !forcePerf;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = this.isMobile ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
@@ -271,17 +287,63 @@ export class PenBattleEngine {
     this.scene.background = new THREE.Color(0xe6d8bc);
     this.scene.fog = new THREE.FogExp2(0xe2d4b8, 0.042);
 
-    // Studio RoomEnvironment reflection for glossy pens & brushed metals
+    // Single shared Studio RoomEnvironment reflection (reused by both classroom AND shop preview!)
     const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    const envSource = new RoomEnvironment();
+    this.envRT = pmrem.fromScene(envSource, 0.04);
+    this.scene.environment = this.envRT.texture;
+    envSource.dispose();
     pmrem.dispose();
 
-    // Camera
+    // Lightweight shared Pen Shop preview scene (ZERO extra WebGLRenderer!)
+    this.previewScene = new THREE.Scene();
+    this.previewScene.background = new THREE.Color(0x0b1120);
+    this.previewScene.environment = this.envRT.texture;
+    this.previewCamera = new THREE.PerspectiveCamera(34, 1.6, 0.05, 10);
+    this.previewCamera.position.set(0, 0.20, 0.76);
+    this.previewCamera.lookAt(0, -0.01, 0);
+    const pHemi = new THREE.HemisphereLight(0xdbeeff, 0x1e293b, 0.9);
+    const pKey = new THREE.DirectionalLight(0xfff5e0, 2.3);
+    pKey.position.set(1.4, 2.2, 2.0);
+    const pRim = new THREE.DirectionalLight(0x93c5fd, 1.1);
+    pRim.position.set(-1.6, 1.0, -1.6);
+    this.previewGlowLight = new THREE.PointLight(0xfacc15, 2.0, 2.0);
+    this.previewGlowLight.position.set(0, -0.08, 0.18);
+    this.previewScene.add(pHemi, pKey, pRim, this.previewGlowLight);
+    this.previewDiscGeo = new THREE.CylinderGeometry(0.185, 0.21, 0.018, 32);
+    this.previewDiscMat = new THREE.MeshStandardMaterial({
+      color: 0x0f172a,
+      metalness: 0.85,
+      roughness: 0.22,
+    });
+    const pDisc = new THREE.Mesh(this.previewDiscGeo, this.previewDiscMat);
+    pDisc.position.y = -0.1;
+    this.previewScene.add(pDisc);
+    this.previewRingGeo = new THREE.TorusGeometry(0.19, 0.006, 8, 40);
+    this.previewPedestalRingMat = new THREE.MeshBasicMaterial({
+      color: 0xfacc15,
+      transparent: true,
+      opacity: 0.95,
+    });
+    const pRing = new THREE.Mesh(this.previewRingGeo, this.previewPedestalRingMat);
+    pRing.rotation.x = Math.PI / 2;
+    pRing.position.y = -0.09;
+    this.previewScene.add(pRing);
+
+    // Camera (widen FOV gracefully on narrow portrait phones so both students & pens stay framed!)
     const preset = CAMERA_PRESETS[initial.cameraPreset] ?? CAMERA_PRESETS.match;
-    this.camera = new THREE.PerspectiveCamera(44, w / h, 0.08, 40);
-    this.camera.position.copy(preset.pos);
-    this.desiredCamPos.copy(preset.pos);
-    this.desiredCamTarget.copy(preset.target);
+    const aspect = w / h;
+    const fov = aspect < 0.95 ? THREE.MathUtils.clamp(44 + (0.95 - aspect) * 46, 44, 68) : 44;
+    this.camera = new THREE.PerspectiveCamera(fov, aspect, 0.08, 40);
+    if (aspect < 0.85 && initial.cameraPreset === 'match') {
+      this.camera.position.set(-0.56, 1.54, 2.38);
+      this.desiredCamPos.set(-0.56, 1.54, 2.38);
+      this.desiredCamTarget.set(-0.18, 0.94, -0.22);
+    } else {
+      this.camera.position.copy(preset.pos);
+      this.desiredCamPos.copy(preset.pos);
+      this.desiredCamTarget.copy(preset.target);
+    }
 
     // OrbitControls (only active when dragging empty background / inspecting; locked during pen aiming)
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
@@ -300,15 +362,16 @@ export class PenBattleEngine {
     });
     this.controls.update();
 
-    // Lighting Rig: Warm golden morning sunlight from left windows + cool sky hemisphere fill
-    const hemi = new THREE.HemisphereLight(0xdbeeff, 0x8a5e34, 0.85);
+    // Lighting Rig: Balanced warm golden sunlight from left windows + natural sky fill (no skin blowout!)
+    const hemi = new THREE.HemisphereLight(0xdbeeff, 0x8a5e34, 0.56);
     this.scene.add(hemi);
 
-    const sunKey = new THREE.DirectionalLight(0xfff0d0, 2.35);
+    const sunKey = new THREE.DirectionalLight(0xfff0d0, 1.72);
     sunKey.position.set(-4.6, 3.9, 1.8);
     sunKey.castShadow = true;
-    sunKey.shadow.mapSize.width = 1024;
-    sunKey.shadow.mapSize.height = 1024;
+    const shadowSize = this.isMobile ? 512 : 1024;
+    sunKey.shadow.mapSize.width = shadowSize;
+    sunKey.shadow.mapSize.height = shadowSize;
     sunKey.shadow.camera.near = 0.8;
     sunKey.shadow.camera.far = 14;
     sunKey.shadow.camera.left = -3.2;
@@ -319,26 +382,37 @@ export class PenBattleEngine {
     sunKey.shadow.normalBias = 0.025;
     this.scene.add(sunKey);
 
-    // Subtle cool right-side fill + back rim so dark pens pop against the walnut desk
-    const fillLight = new THREE.DirectionalLight(0xcbe0ff, 0.65);
+    // Subtle cool right-side fill + back rim so dark pens & clothing contours read cleanly
+    const fillLight = new THREE.DirectionalLight(0xcbe0ff, 0.42);
     fillLight.position.set(3.5, 2.4, 2.8);
     this.scene.add(fillLight);
 
-    const rimLight = new THREE.DirectionalLight(0xffe7b8, 0.62);
+    const rimLight = new THREE.DirectionalLight(0xffe7b8, 0.40);
     rimLight.position.set(-1.5, 2.8, -3.6);
     this.scene.add(rimLight);
 
-    // Subtle warm sunlit bounce light off the walnut desk onto student faces & necks (natural SSS warmth!)
-    const deskBounce = new THREE.PointLight(0xffcf9e, 1.15, 3.6, 1.8);
+    // Gentle warm sunlit bounce light off the walnut desk onto student faces & necks
+    const deskBounce = new THREE.PointLight(0xffcf9e, 0.32, 3.4, 1.8);
     deskBounce.position.set(-0.08, 0.92, -0.18);
     this.scene.add(deskBounce);
 
     // Build Classroom, Students, Pens & Contact Shadows
-    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-    this.classroom = buildClassroom(maxAniso, this.isSoftwareGl);
+    const rawAniso = this.renderer.capabilities.getMaxAnisotropy();
+    const maxAniso = this.isMobile ? Math.min(rawAniso, 4) : rawAniso;
+    this.classroom = buildClassroom(maxAniso, this.isSoftwareGl || this.isMobile);
     this.scene.add(this.classroom.group);
 
-    this.students = buildStudents(maxAniso);
+    this.students = buildStudents({
+      maxAnisotropy: maxAniso,
+      isSoftwareGl: this.isSoftwareGl,
+      isMobile: this.isMobile,
+      onStatus: (status) => {
+        this.callbacks.onCharactersStatus?.(status);
+      },
+      onError: (_role, message) => {
+        this.pushToast(message);
+      },
+    });
     this.scene.add(this.students.player.group);
     this.scene.add(this.students.opponent.group);
 
@@ -418,10 +492,6 @@ export class PenBattleEngine {
     this.trailPoints.frustumCulled = false;
     this.scene.add(this.trailPoints);
 
-    this.playerBaseRightArmRot.copy(this.students.player.baseRightArmRot);
-    this.oppBaseRightArmRot.copy(this.students.opponent.baseRightArmRot);
-    this.playerBaseLeftArmRot.copy(this.students.player.baseLeftArmRot);
-    this.oppBaseLeftArmRot.copy(this.students.opponent.baseLeftArmRot);
     this.oppHeadLookX = this.students.opponent.baseHeadRotX;
     this.oppHeadLookY = this.students.opponent.baseHeadRotY;
 
@@ -510,7 +580,100 @@ export class PenBattleEngine {
     // Handle WebGL context loss safely
     this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost, false);
 
-    // Emit initial state & start render loop
+    // Register single-renderer preview bridge so PenPreview3D never spawns a 2nd WebGLRenderer!
+    (window as unknown as Record<string, unknown>).__penBattleRenderPreview = (
+      penId: PenId,
+      rarityHex: number,
+      targetCanvas: HTMLCanvasElement,
+      spinOffset: number,
+      elapsedSec: number
+    ) => {
+      if (this.disposed) return;
+      const ctx2d = targetCanvas.getContext('2d');
+      if (!ctx2d) return;
+      if (this.previewPenId !== penId || !this.previewPen) {
+        if (this.previewPen) {
+          this.previewScene.remove(this.previewPen.group);
+          this.previewPen.dispose();
+          this.previewPen = null;
+        }
+        const spec = getPenSpec(penId);
+        const built = buildPenMesh(spec);
+        built.group.position.set(0, 0.025, 0);
+        built.group.rotation.set(0.15, spinOffset, 0.28);
+        built.group.scale.setScalar(1.18);
+        this.previewScene.add(built.group);
+        this.previewPen = built;
+        this.previewPenId = penId;
+      }
+      this.previewPedestalRingMat.color.setHex(rarityHex);
+      this.previewGlowLight.color.setHex(rarityHex);
+      this.previewPen.group.rotation.y = spinOffset;
+      this.previewPen.group.position.y = 0.025 + Math.sin(elapsedSec * 2.1) * 0.012;
+      this.previewPen.animate?.(elapsedSec);
+
+      const dpr = this.renderer.getPixelRatio();
+      const dom = this.renderer.domElement;
+      const tw = Math.max(1, targetCanvas.width);
+      const th = Math.max(1, targetCanvas.height);
+      const cw = Math.max(1, dom.width);
+      const ch = Math.max(1, dom.height);
+      const drawW = Math.min(cw, tw);
+      const drawH = Math.min(ch, th);
+      const cssW = drawW / dpr;
+      const cssH = drawH / dpr;
+
+      this.previewCamera.aspect = drawW / drawH;
+      this.previewCamera.updateProjectionMatrix();
+
+      const prevShadowAuto = this.renderer.shadowMap.autoUpdate;
+      this.renderer.shadowMap.autoUpdate = false;
+      this.renderer.setScissorTest(true);
+      this.renderer.setViewport(0, 0, cssW, cssH);
+      this.renderer.setScissor(0, 0, cssW, cssH);
+      this.renderer.render(this.previewScene, this.previewCamera);
+      ctx2d.clearRect(0, 0, tw, th);
+      // WebGL origin is bottom-left, so copy from y = ch - drawH
+      ctx2d.drawImage(dom, 0, ch - drawH, drawW, drawH, 0, 0, tw, th);
+      this.renderer.setScissorTest(false);
+      this.renderer.setViewport(0, 0, cw / dpr, ch / dpr);
+      this.renderer.render(this.scene, this.camera);
+      this.renderer.shadowMap.autoUpdate = prevShadowAuto;
+    };
+
+    // Emit initial state & expose read-only debug inspector for live scene verification
+    (window as unknown as Record<string, unknown>).__penBattleDebug = () => {
+      const frustum = new THREE.Frustum();
+      const projScreen = new THREE.Matrix4().multiplyMatrices(
+        this.camera.projectionMatrix,
+        this.camera.matrixWorldInverse
+      );
+      frustum.setFromProjectionMatrix(projScreen);
+      const pInfo = this.students.player.getDebugInfo(this.scene);
+      const oInfo = this.students.opponent.getDebugInfo(this.scene);
+      const pBox = pInfo.worldBoundsMin && pInfo.worldBoundsMax
+        ? new THREE.Box3(
+            new THREE.Vector3(...pInfo.worldBoundsMin),
+            new THREE.Vector3(...pInfo.worldBoundsMax)
+          )
+        : null;
+      const oBox = oInfo.worldBoundsMin && oInfo.worldBoundsMax
+        ? new THREE.Box3(
+            new THREE.Vector3(...oInfo.worldBoundsMin),
+            new THREE.Vector3(...oInfo.worldBoundsMax)
+          )
+        : null;
+      return {
+        cameraPos: this.camera.position.toArray().map((v) => +v.toFixed(3)),
+        cameraTarget: this.controls.target.toArray().map((v) => +v.toFixed(3)),
+        cameraFov: +this.camera.fov.toFixed(1),
+        introActive: this.introActive,
+        showcaseMode: this.showcaseMode,
+        player: { ...pInfo, inFrustum: pBox ? frustum.intersectsBox(pBox) : false },
+        opponent: { ...oInfo, inFrustum: oBox ? frustum.intersectsBox(oBox) : false },
+      };
+    };
+
     this.emitLiveState(true);
     this.lastTime = performance.now();
     this.tick();
@@ -861,36 +1024,34 @@ export class PenBattleEngine {
     this.lastTime = now;
     this.elapsed += dt;
 
-    // Realistic student animations: breathing, eye blinking, head tracking, flicking, reactions & win/loss poses!
-    const breath = Math.sin(this.elapsed * 1.65) * 0.0055;
-    const oppBreath = Math.sin(this.elapsed * 1.45 + 1.2) * 0.0065;
+    // Advance GLB AnimationMixers ("Idle" breathing/sway clips)
+    this.students.update(dt);
 
-    // Periodic smooth eye blinking for both students
+    // Periodic smooth eye blinking via actual GLB morph targets (eyeBlinkLeft/eyeBlinkRight)
     const updateBlink = (
-      rig: typeof this.students.opponent,
       timerKey: 'oppBlinkTimer' | 'playerBlinkTimer',
       elapsedKey: 'oppBlinkElapsed' | 'playerBlinkElapsed'
-    ) => {
+    ): number => {
       if (this[elapsedKey] >= 0) {
         this[elapsedKey] += dt;
         const dur = 0.16;
         if (this[elapsedKey] >= dur) {
           this[elapsedKey] = -1;
           this[timerKey] = 2.4 + Math.random() * 2.8;
-          rig.setBlink(0);
-        } else {
-          const p = this[elapsedKey] / dur;
-          rig.setBlink(Math.sin(p * Math.PI));
+          return 0;
         }
-      } else {
-        this[timerKey] -= dt;
-        if (this[timerKey] <= 0) {
-          this[elapsedKey] = 0;
-        }
+        return Math.sin((this[elapsedKey] / dur) * Math.PI);
       }
+      this[timerKey] -= dt;
+      if (this[timerKey] <= 0) {
+        this[elapsedKey] = 0;
+      }
+      return 0;
     };
-    updateBlink(this.students.opponent, 'oppBlinkTimer', 'oppBlinkElapsed');
-    updateBlink(this.students.player, 'playerBlinkTimer', 'playerBlinkElapsed');
+    const oppBlink = updateBlink('oppBlinkTimer', 'oppBlinkElapsed');
+    const playerBlink = updateBlink('playerBlinkTimer', 'playerBlinkElapsed');
+    this.students.opponent.setBlink(oppBlink);
+    this.students.player.setBlink(playerBlink);
 
     if (this.hitReactTimer > 0) {
       this.hitReactTimer = Math.max(0, this.hitReactTimer - dt);
@@ -899,116 +1060,90 @@ export class PenBattleEngine {
       this.oppFlickTimer = Math.max(0, this.oppFlickTimer - dt);
     }
 
+    const breath = Math.sin(this.elapsed * 1.65) * 0.004;
+    const oppBreath = Math.sin(this.elapsed * 1.45 + 1.2) * 0.0045;
+
     if (this.celebratingWinner === 'player') {
       this.celebrateTimer += dt;
-      const bounce = Math.abs(Math.sin(this.celebrateTimer * 7.2)) * 0.042;
-      // Happy winner reaction (Player)
-      this.students.player.torsoGroup.position.y = 0.56 + bounce;
-      this.students.player.torsoGroup.rotation.x = THREE.MathUtils.damp(
-        this.students.player.torsoGroup.rotation.x,
-        0.0,
-        6,
-        dt
-      );
-      this.students.player.rightArmPivot.rotation.set(
-        -2.05,
-        -0.18,
-        -0.25 + Math.sin(this.celebrateTimer * 8.5) * 0.22
-      );
-      this.students.player.leftArmPivot.rotation.set(
-        -1.95,
-        0.18,
-        0.25 - Math.sin(this.celebrateTimer * 8.5) * 0.22
-      );
+      const bounce = Math.abs(Math.sin(this.celebrateTimer * 7.2)) * 0.036;
       this.students.player.setExpression('happy');
+      this.students.player.applyPose(dt, {
+        torsoLeanX: 0.04,
+        headPitch: 0.04,
+        headYaw: Math.sin(this.celebrateTimer * 2.2) * 0.08,
+        rightArmLift: 0,
+        rightArmSwing: 0,
+        rightIndexCurl: 0.15,
+        leftArmLift: 0,
+        hipsBounceY: bounce,
+        celebrateWave: this.celebrateTimer * 8.5,
+        isWinner: true,
+        isLoser: false,
+        expression: 'happy',
+        blink: playerBlink,
+      });
 
-      // Disappointed loser reaction (Opponent slumps shoulders & dips head)
-      this.students.opponent.torsoGroup.position.y = 0.56 + oppBreath * 0.6;
-      this.students.opponent.torsoGroup.rotation.x = THREE.MathUtils.damp(
-        this.students.opponent.torsoGroup.rotation.x,
-        0.34,
-        4.5,
-        dt
-      );
-      this.students.opponent.headPivot.rotation.x = THREE.MathUtils.damp(
-        this.students.opponent.headPivot.rotation.x,
-        0.48,
-        4.5,
-        dt
-      );
-      this.students.opponent.rightArmPivot.rotation.copy(this.oppBaseRightArmRot);
-      this.students.opponent.leftArmPivot.rotation.copy(this.oppBaseLeftArmRot);
       this.students.opponent.setExpression('disappointed');
+      this.students.opponent.applyPose(dt, {
+        torsoLeanX: 0.34,
+        headPitch: 0.42,
+        headYaw: 0,
+        rightArmLift: 0,
+        rightArmSwing: 0,
+        rightIndexCurl: 0.28,
+        leftArmLift: 0,
+        hipsBounceY: oppBreath * 0.5,
+        celebrateWave: 0,
+        isWinner: false,
+        isLoser: true,
+        expression: 'disappointed',
+        blink: oppBlink,
+      });
     } else if (this.celebratingWinner === 'opponent') {
       this.celebrateTimer += dt;
-      const bounce = Math.abs(Math.sin(this.celebrateTimer * 7.2)) * 0.042;
-      // Happy winner reaction (Opponent)
-      this.students.opponent.torsoGroup.position.y = 0.56 + bounce;
-      this.students.opponent.torsoGroup.rotation.x = THREE.MathUtils.damp(
-        this.students.opponent.torsoGroup.rotation.x,
-        0.04,
-        6,
-        dt
-      );
-      this.students.opponent.headPivot.rotation.x = THREE.MathUtils.damp(
-        this.students.opponent.headPivot.rotation.x,
-        0.06,
-        6,
-        dt
-      );
-      this.students.opponent.rightArmPivot.rotation.set(
-        -2.05,
-        0.18,
-        0.25 + Math.sin(this.celebrateTimer * 8.5) * 0.22
-      );
-      this.students.opponent.leftArmPivot.rotation.set(
-        -1.95,
-        -0.18,
-        -0.25 - Math.sin(this.celebrateTimer * 8.5) * 0.22
-      );
+      const bounce = Math.abs(Math.sin(this.celebrateTimer * 7.2)) * 0.036;
       this.students.opponent.setExpression('happy');
+      this.students.opponent.applyPose(dt, {
+        torsoLeanX: 0.04,
+        headPitch: 0.04,
+        headYaw: Math.sin(this.celebrateTimer * 2.2) * 0.08,
+        rightArmLift: 0,
+        rightArmSwing: 0,
+        rightIndexCurl: 0.15,
+        leftArmLift: 0,
+        hipsBounceY: bounce,
+        celebrateWave: this.celebrateTimer * 8.5,
+        isWinner: true,
+        isLoser: false,
+        expression: 'happy',
+        blink: oppBlink,
+      });
 
-      // Disappointed loser reaction (Player slumps slightly)
-      this.students.player.torsoGroup.position.y = 0.56 + breath * 0.6;
-      this.students.player.torsoGroup.rotation.x = THREE.MathUtils.damp(
-        this.students.player.torsoGroup.rotation.x,
-        0.28,
-        4.5,
-        dt
-      );
-      this.students.player.rightArmPivot.rotation.copy(this.playerBaseRightArmRot);
-      this.students.player.leftArmPivot.rotation.copy(this.playerBaseLeftArmRot);
       this.students.player.setExpression('disappointed');
+      this.students.player.applyPose(dt, {
+        torsoLeanX: 0.32,
+        headPitch: 0.38,
+        headYaw: 0,
+        rightArmLift: 0,
+        rightArmSwing: 0,
+        rightIndexCurl: 0.28,
+        leftArmLift: 0,
+        hipsBounceY: breath * 0.5,
+        celebrateWave: 0,
+        isWinner: false,
+        isLoser: true,
+        expression: 'disappointed',
+        blink: playerBlink,
+      });
     } else if (!this.introActive) {
       const reactPulse = this.hitReactTimer > 0 ? Math.sin((this.hitReactTimer / 0.55) * Math.PI) : 0;
+      const handIdle = Math.sin(this.elapsed * 1.15) * 0.008;
 
-      // Subtle living torso breathing + hit lean
-      this.students.player.torsoGroup.position.y = 0.56 + breath;
-      this.students.player.torsoGroup.rotation.x = THREE.MathUtils.damp(
-        this.students.player.torsoGroup.rotation.x,
-        this.students.player.baseTorsoRotX + reactPulse * 0.055,
-        8,
-        dt
-      );
+      const mood = reactPulse > 0.15 ? 'surprised' : 'focused';
+      this.students.opponent.setExpression(mood);
+      this.students.player.setExpression(mood);
 
-      this.students.opponent.torsoGroup.position.y = 0.56 + oppBreath;
-      this.students.opponent.torsoGroup.rotation.x = THREE.MathUtils.damp(
-        this.students.opponent.torsoGroup.rotation.x,
-        this.students.opponent.baseTorsoRotX - reactPulse * 0.065,
-        8,
-        dt
-      );
-
-      // Facial expressions react briefly when pens collide
-      if (reactPulse > 0.15) {
-        this.students.opponent.setExpression('surprised');
-        this.students.player.setExpression('surprised');
-      } else {
-        this.students.opponent.setExpression('focused');
-        this.students.player.setExpression('focused');
-      }
-
-      // Opponent dynamically tracks the active/player pen smoothly on the desk!
+      // Opponent dynamically tracks the active/player pen smoothly on the desk
       const lookPen =
         this.isSimulating || this.turn === 'player' ? this.bodies.player : this.bodies.opponent;
       const dx = lookPen.x - this.students.opponent.group.position.x;
@@ -1017,51 +1152,93 @@ export class PenBattleEngine {
       const targetYaw = THREE.MathUtils.clamp(rawYaw, -0.34, 0.34) + Math.sin(this.elapsed * 0.55) * 0.025;
       const targetPitch =
         this.students.opponent.baseHeadRotX +
-        THREE.MathUtils.clamp((0.9 - Math.hypot(dx, dz)) * 0.12, -0.06, 0.1) -
-        reactPulse * 0.09;
+        THREE.MathUtils.clamp((0.9 - Math.hypot(dx, dz)) * 0.06, -0.08, 0.04) -
+        reactPulse * 0.08;
       this.oppHeadLookX = THREE.MathUtils.damp(this.oppHeadLookX, targetPitch, 5.5, dt);
       this.oppHeadLookY = THREE.MathUtils.damp(this.oppHeadLookY, targetYaw, 5.5, dt);
-      this.students.opponent.headPivot.rotation.set(this.oppHeadLookX, this.oppHeadLookY, 0);
 
-      // Subtle attentive player head drift
-      this.students.player.headPivot.rotation.set(
-        this.students.player.baseHeadRotX + reactPulse * 0.05,
-        this.students.player.baseHeadRotY + Math.sin(this.elapsed * 0.45) * 0.03,
-        0
-      );
-
-      // Subtle idle hand breathing + crisp opponent flick animation!
-      const handIdle = Math.sin(this.elapsed * 1.15) * 0.012;
-      this.students.player.rightArmPivot.rotation.set(
-        this.playerBaseRightArmRot.x + handIdle,
-        this.playerBaseRightArmRot.y,
-        this.playerBaseRightArmRot.z
-      );
-      this.students.player.leftArmPivot.rotation.copy(this.playerBaseLeftArmRot);
-
+      // Crisp opponent flick gesture synchronized with CPU shot timer
+      let oppArmSwing = 0;
+      let oppArmLift = -handIdle * 0.6;
+      let oppIdxCurl = 0.24 + Math.sin(this.elapsed * 1.6) * 0.04;
       if (this.oppFlickTimer > 0) {
         const u = 1 - this.oppFlickTimer / 0.42;
         const swing = u < 0.35 ? -u * 0.52 : Math.sin(((u - 0.35) / 0.65) * Math.PI) * 0.32;
-        this.students.opponent.rightArmPivot.rotation.set(
-          this.oppBaseRightArmRot.x + swing * 0.55,
-          this.oppBaseRightArmRot.y,
-          this.oppBaseRightArmRot.z
-        );
-        if (this.students.opponent.indexFingerPivot) {
-          this.students.opponent.indexFingerPivot.rotation.x = 0.24 - swing * 1.85;
-        }
-      } else {
-        this.students.opponent.rightArmPivot.rotation.set(
-          this.oppBaseRightArmRot.x - handIdle * 0.7,
-          this.oppBaseRightArmRot.y,
-          this.oppBaseRightArmRot.z
-        );
-        if (this.students.opponent.indexFingerPivot) {
-          this.students.opponent.indexFingerPivot.rotation.x =
-            0.24 + Math.sin(this.elapsed * 1.6) * 0.04;
-        }
+        oppArmSwing = swing * 0.16;
+        oppArmLift = Math.max(0, -swing * 0.04);
+        oppIdxCurl = 0.24 - swing * 1.45;
       }
-      this.students.opponent.leftArmPivot.rotation.copy(this.oppBaseLeftArmRot);
+
+      this.students.player.applyPose(dt, {
+        torsoLeanX: this.students.player.baseTorsoRotX + reactPulse * 0.055,
+        headPitch: this.students.player.baseHeadRotX + reactPulse * 0.05,
+        headYaw: this.students.player.baseHeadRotY + Math.sin(this.elapsed * 0.45) * 0.03,
+        rightArmLift: handIdle,
+        rightArmSwing: 0,
+        rightIndexCurl: 0.22 + Math.sin(this.elapsed * 1.4) * 0.03,
+        leftArmLift: 0,
+        hipsBounceY: breath,
+        celebrateWave: 0,
+        isWinner: false,
+        isLoser: false,
+        expression: mood,
+        blink: playerBlink,
+      });
+
+      this.students.opponent.applyPose(dt, {
+        torsoLeanX: this.students.opponent.baseTorsoRotX - reactPulse * 0.065,
+        headPitch: this.oppHeadLookX,
+        headYaw: this.oppHeadLookY,
+        rightArmLift: oppArmLift,
+        rightArmSwing: oppArmSwing,
+        rightIndexCurl: oppIdxCurl,
+        leftArmLift: 0,
+        hipsBounceY: oppBreath,
+        celebrateWave: 0,
+        isWinner: false,
+        isLoser: false,
+        expression: mood,
+        blink: oppBlink,
+      });
+    } else {
+      // Keep both GLB characters naturally seated & breathing during the cinematic intro
+      // (Scene 2 lifts each player's right hand when placing their pen!)
+      const pLift = this.introTime >= 3.8 && this.introTime < 5.03
+        ? Math.max(0, 1 - (this.introTime - 3.8) / 0.96) * 0.14
+        : 0;
+      const oLift = this.introTime >= 5.03 && this.introTime < 6.26
+        ? Math.max(0, 1 - (this.introTime - 5.03) / 0.89) * 0.14
+        : 0;
+      this.students.player.applyPose(dt, {
+        torsoLeanX: this.students.player.baseTorsoRotX,
+        headPitch: this.students.player.baseHeadRotX,
+        headYaw: Math.sin(this.elapsed * 0.5) * 0.04,
+        rightArmLift: pLift,
+        rightArmSwing: pLift * 0.25,
+        rightIndexCurl: 0.25,
+        leftArmLift: 0,
+        hipsBounceY: breath,
+        celebrateWave: 0,
+        isWinner: false,
+        isLoser: false,
+        expression: 'focused',
+        blink: playerBlink,
+      });
+      this.students.opponent.applyPose(dt, {
+        torsoLeanX: this.students.opponent.baseTorsoRotX,
+        headPitch: this.students.opponent.baseHeadRotX,
+        headYaw: Math.sin(this.elapsed * 0.45 + 1.0) * 0.04,
+        rightArmLift: oLift,
+        rightArmSwing: oLift * 0.25,
+        rightIndexCurl: 0.25,
+        leftArmLift: 0,
+        hipsBounceY: oppBreath,
+        celebrateWave: 0,
+        isWinner: false,
+        isLoser: false,
+        expression: 'focused',
+        blink: oppBlink,
+      });
     }
     this.classroom.globeSphere.rotation.y += dt * 0.08;
     this.classroom.dustMotes.position.y = Math.sin(this.elapsed * 0.35) * 0.06;
@@ -1319,7 +1496,14 @@ export class PenBattleEngine {
     if (this.disposed) return;
     const w = Math.max(this.container.clientWidth, 320);
     const h = Math.max(this.container.clientHeight, 240);
-    this.camera.aspect = w / h;
+    const aspect = w / h;
+    this.camera.aspect = aspect;
+    this.camera.fov = aspect < 0.95 ? THREE.MathUtils.clamp(44 + (0.95 - aspect) * 46, 44, 68) : 44;
+    if (aspect < 0.85 && !this.introActive && !this.isAiming) {
+      this.camera.position.set(-0.56, 1.54, 2.38);
+      this.controls.target.set(-0.18, 0.94, -0.22);
+      this.controls.update();
+    }
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
     this.updateAimScreenAnchor(this.getActivePenBody());
@@ -1490,7 +1674,6 @@ export class PenBattleEngine {
         // Student 1 places pen down confidently
         const pLift = Math.max(0, 1 - u / 0.22);
         this.bodies.player.y = DESK_TOP_Y + 0.0155 + pLift * 0.14;
-        this.students.player.rightArmPivot.rotation.set(-0.35 * pLift, -0.08, 0);
         if (!this.introP1Placed && u > 0.21) {
           this.introP1Placed = true;
           soundEngine.playPenPlace();
@@ -1508,7 +1691,6 @@ export class PenBattleEngine {
         const oLift = Math.max(0, 1 - su / 0.72);
         this.bodies.player.y = DESK_TOP_Y + 0.0155;
         this.bodies.opponent.y = DESK_TOP_Y + 0.0155 + oLift * 0.14;
-        this.students.opponent.rightArmPivot.rotation.set(-0.38 * oLift, -0.1, 0);
         if (!this.introP2Placed && su > 0.7) {
           this.introP2Placed = true;
           soundEngine.playPenPlace();
@@ -1632,12 +1814,6 @@ export class PenBattleEngine {
     this.introShowcaseGroup.visible = false;
     this.introSparkPoints.visible = false;
     this.lightningLine.visible = false;
-    this.students.player.rightArmPivot.rotation.copy(this.playerBaseRightArmRot);
-    this.students.player.leftArmPivot.rotation.copy(this.playerBaseLeftArmRot);
-    this.students.opponent.rightArmPivot.rotation.copy(this.oppBaseRightArmRot);
-    this.students.opponent.leftArmPivot.rotation.copy(this.oppBaseLeftArmRot);
-    this.students.player.torsoGroup.rotation.x = this.students.player.baseTorsoRotX;
-    this.students.opponent.torsoGroup.rotation.x = this.students.opponent.baseTorsoRotX;
     this.students.player.setExpression('focused');
     this.students.opponent.setExpression('focused');
     this.resetPens();
@@ -1649,14 +1825,15 @@ export class PenBattleEngine {
     this.paused = paused;
   }
 
+  public retryCharacterLoad(): void {
+    this.students.retry();
+  }
+
   public setShowcaseMode(active: boolean, preset: CameraPreset = 'match'): void {
     this.showcaseMode = active;
     this.controls.enabled = !active;
     if (!active) {
-      const cfg = CAMERA_PRESETS[preset] ?? CAMERA_PRESETS.match;
-      this.desiredCamPos.copy(cfg.pos);
-      this.desiredCamTarget.copy(cfg.target);
-      this.transitioningCam = true;
+      this.setCameraPreset(preset);
       this.updateAimScreenAnchor(this.getActivePenBody());
       this.emitLiveState(true);
     }
@@ -1665,8 +1842,13 @@ export class PenBattleEngine {
   public setCameraPreset(preset: CameraPreset): void {
     const cfg = CAMERA_PRESETS[preset];
     if (!cfg) return;
-    this.desiredCamPos.copy(cfg.pos);
-    this.desiredCamTarget.copy(cfg.target);
+    if (preset === 'match' && this.camera.aspect < 0.85) {
+      this.desiredCamPos.set(-0.56, 1.54, 2.38);
+      this.desiredCamTarget.set(-0.18, 0.94, -0.22);
+    } else {
+      this.desiredCamPos.copy(cfg.pos);
+      this.desiredCamTarget.copy(cfg.target);
+    }
     this.transitioningCam = true;
   }
 
@@ -1738,14 +1920,6 @@ export class PenBattleEngine {
     this.celebrateTimer = 0;
     this.hitReactTimer = 0;
     this.oppFlickTimer = 0;
-    this.students.player.rightArmPivot.rotation.copy(this.playerBaseRightArmRot);
-    this.students.player.leftArmPivot.rotation.copy(this.playerBaseLeftArmRot);
-    this.students.opponent.rightArmPivot.rotation.copy(this.oppBaseRightArmRot);
-    this.students.opponent.leftArmPivot.rotation.copy(this.oppBaseLeftArmRot);
-    this.students.player.torsoGroup.rotation.x = this.students.player.baseTorsoRotX;
-    this.students.opponent.torsoGroup.rotation.x = this.students.opponent.baseTorsoRotX;
-    this.students.player.torsoGroup.position.y = 0.56;
-    this.students.opponent.torsoGroup.position.y = 0.56;
     this.students.player.setExpression('focused');
     this.students.opponent.setExpression('focused');
     this.resetPens();
@@ -1777,6 +1951,21 @@ export class PenBattleEngine {
     (this.lightningLine.material as THREE.Material).dispose();
     this.trailPoints.geometry.dispose();
     (this.trailPoints.material as THREE.Material).dispose();
+    delete (window as unknown as Record<string, unknown>).__penBattleDebug;
+    delete (window as unknown as Record<string, unknown>).__penBattleRenderPreview;
+    if (this.previewPen) {
+      this.previewScene.remove(this.previewPen.group);
+      this.previewPen.dispose();
+      this.previewPen = null;
+    }
+    this.previewDiscGeo.dispose();
+    this.previewDiscMat.dispose();
+    this.previewRingGeo.dispose();
+    this.previewPedestalRingMat.dispose();
+    this.envRT?.dispose();
+    this.envRT = null;
+    this.scene.environment = null;
+    this.previewScene.environment = null;
     this.shadowTex.dispose();
     this.renderer.dispose();
     if (dom.parentElement === this.container) {

@@ -39,7 +39,7 @@ export function buildPenMesh(spec: PenSpec): BuiltPen {
   const bodyMat = track(
     new THREE.MeshPhysicalMaterial({
       color: decalTex ? 0xffffff : spec.bodyColor,
-      map: decalTex ?? undefined,
+      ...(decalTex ? { map: decalTex } : {}),
       roughness: spec.roughness,
       metalness: spec.metalness,
       clearcoat: spec.transparentBody ? 0.9 : 0.65,

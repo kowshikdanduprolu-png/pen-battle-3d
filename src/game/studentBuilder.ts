@@ -1,935 +1,896 @@
 import * as THREE from 'three';
-import { createUniformTieTexture } from './characterTextures';
-import { DESK_DEPTH, DESK_TOP_Y } from './classroomBuilder';
-import {
-  createHairCardGeometry,
-  createSculptedHeadGeometry,
-  createSculptedLimbGeometry,
-  createSculptedShirtTorsoGeometry,
-} from './humanHeadGeometry';
-import {
-  createFacePBRTextures,
-  createHairCardTextures,
-  createLimbSkinTextures,
-  createRealisticEyeTexture,
-  createUniformShirtPBRTextures,
-} from './humanTextures';
+import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js';
+import { DESK_TOP_Y } from './classroomBuilder';
 
-export type StudentExpression = 'focused' | 'happy' | 'disappointed' | 'surprised';
+export type ExpressionMood = 'focused' | 'happy' | 'disappointed' | 'surprised';
+
+export interface CharacterLoadStatus {
+  loading: boolean;
+  progress: number; // 0..100
+  playerLoaded: boolean;
+  opponentLoaded: boolean;
+  error: string | null;
+}
+
+export interface StudentPoseTargets {
+  torsoLeanX: number;
+  headPitch: number;
+  headYaw: number;
+  rightArmLift: number;
+  rightArmSwing: number;
+  rightIndexCurl: number;
+  leftArmLift: number;
+  hipsBounceY: number;
+  celebrateWave: number; // 0 = seated desk pose, >0 = celebratory raised arms
+  isWinner: boolean;
+  isLoser: boolean;
+  expression: ExpressionMood;
+  blink: number;
+}
+
+export interface StudentDebugInfo {
+  role: 'player' | 'opponent';
+  url: string;
+  loaded: boolean;
+  error: string | null;
+  inScene: boolean;
+  visible: boolean;
+  position: [number, number, number];
+  rotationY: number;
+  scale: [number, number, number];
+  meshCount: number;
+  visibleMeshCount: number;
+  animationNames: string[];
+  worldBoundsMin: [number, number, number] | null;
+  worldBoundsMax: [number, number, number] | null;
+}
 
 export interface StudentRig {
   group: THREE.Group;
-  headPivot: THREE.Group;
-  rightArmPivot: THREE.Group;
-  leftArmPivot: THREE.Group;
+  modelRoot: THREE.Group;
   torsoGroup: THREE.Group;
-  indexFingerPivot: THREE.Group | null;
-  eyelids: THREE.Group[];
-  brows: { left: THREE.Group; right: THREE.Group };
-  mouthGroup: THREE.Group;
+  headPivot: THREE.Object3D;
+  rightArmPivot: THREE.Object3D;
+  leftArmPivot: THREE.Object3D;
+  indexFingerPivot: THREE.Object3D | null;
   baseTorsoRotX: number;
   baseHeadRotX: number;
   baseHeadRotY: number;
   baseRightArmRot: THREE.Euler;
   baseLeftArmRot: THREE.Euler;
-  setExpression: (mood: StudentExpression) => void;
+  isLoaded: () => boolean;
+  getLoadError: () => string | null;
+  getAnimationNames: () => string[];
+  setExpression: (mood: ExpressionMood) => void;
   setBlink: (amount: number) => void;
+  applyPose: (dt: number, state: StudentPoseTargets) => void;
+  getDebugInfo: (scene: THREE.Scene) => StudentDebugInfo;
+  reload: () => void;
   dispose: () => void;
 }
 
-interface BuildStudentOptions {
+export interface StudentsBundle {
+  player: StudentRig;
+  opponent: StudentRig;
+  update: (dt: number) => void;
+  retry: () => void;
+  dispose: () => void;
+}
+
+export interface BuildStudentsOptions {
+  maxAnisotropy?: number;
+  isSoftwareGl?: boolean;
+  isMobile?: boolean;
+  onStatus?: (status: CharacterLoadStatus) => void;
+  onLoaded?: (role: 'player' | 'opponent', meta: { animations: string[]; url: string }) => void;
+  onError?: (role: 'player' | 'opponent', message: string) => void;
+}
+
+const PLAYER_GLB_URL = '/models/Athletic_man.glb';
+const OPPONENT_GLB_URL = '/models/Athletic_man_1.glb';
+
+// Realistic seated student proportions relative to DESK_TOP_Y = 0.74m
+const CHARACTER_SCALE = 1.24;
+const SEATED_HIPS_Y = 0.51;
+const HAND_DESK_Y = DESK_TOP_Y + 0.022;
+
+/** Materials in both Ara 3D Gen GLBs that overlap and clip through the Cap & skull */
+const HIDDEN_OVERLAP_MATERIALS = new Set(['Beret', 'Beret rim', 'Badge']);
+
+// Reusable scratch math objects (zero per-frame allocations)
+const _vA = new THREE.Vector3();
+const _vB = new THREE.Vector3();
+const _vC = new THREE.Vector3();
+const _vD = new THREE.Vector3();
+const _vE = new THREE.Vector3();
+const _vF = new THREE.Vector3();
+const _qA = new THREE.Quaternion();
+const _qB = new THREE.Quaternion();
+const _qC = new THREE.Quaternion();
+const _euler = new THREE.Euler();
+const _box = new THREE.Box3();
+
+function aimBoneWorldDir(
+  root: THREE.Object3D,
+  bone: THREE.Object3D | undefined,
+  child: THREE.Object3D | undefined,
+  targetWorldDir: THREE.Vector3
+): void {
+  if (!bone || !child || !bone.parent) return;
+  if (targetWorldDir.lengthSq() < 1e-6) return;
+  root.updateMatrixWorld(true);
+  bone.getWorldPosition(_vA);
+  child.getWorldPosition(_vB);
+  _vC.copy(_vB).sub(_vA);
+  if (_vC.lengthSq() < 1e-8) return;
+  _vC.normalize();
+  _vD.copy(targetWorldDir).normalize();
+  _qA.setFromUnitVectors(_vC, _vD);
+  bone.getWorldQuaternion(_qB);
+  _qA.multiply(_qB);
+  bone.parent.getWorldQuaternion(_qC);
+  bone.quaternion.copy(_qC.invert().multiply(_qA));
+}
+
+function disposeObjectTree(root: THREE.Object3D): void {
+  const geometries = new Set<THREE.BufferGeometry>();
+  const materials = new Set<THREE.Material>();
+  const textures = new Set<THREE.Texture>();
+
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (mesh.geometry) {
+      geometries.add(mesh.geometry);
+    }
+    const matList = Array.isArray(mesh.material)
+      ? mesh.material
+      : mesh.material
+        ? [mesh.material]
+        : [];
+    for (const mat of matList) {
+      materials.add(mat);
+      const std = mat as THREE.MeshStandardMaterial;
+      if (std.map) textures.add(std.map);
+      if (std.normalMap) textures.add(std.normalMap);
+      if (std.roughnessMap) textures.add(std.roughnessMap);
+      if (std.metalnessMap) textures.add(std.metalnessMap);
+      if (std.emissiveMap) textures.add(std.emissiveMap);
+      if (std.alphaMap) textures.add(std.alphaMap);
+    }
+  });
+
+  textures.forEach((t) => t.dispose());
+  materials.forEach((m) => m.dispose());
+  geometries.forEach((g) => g.dispose());
+}
+
+interface MorphBinding {
+  mesh: THREE.SkinnedMesh;
+  index: number;
+}
+
+function createStudentRig(opts: {
   role: 'player' | 'opponent';
-  skinBase: string;
-  shirtTint: number;
-  withFullTie: boolean;
-  seed: number;
+  url: string;
+  position: THREE.Vector3;
+  rotationY: number;
+  baseTorsoRotX: number;
+  baseHeadRotX: number;
+  handTargetRight: THREE.Vector3;
+  handTargetLeft: THREE.Vector3;
   maxAnisotropy: number;
-}
-
-function seededRand(seed: number): () => number {
-  let s = seed % 2147483647;
-  if (s <= 0) s += 2147483646;
-  return () => {
-    s = (s * 16807) % 2147483647;
-    return (s - 1) / 2147483646;
-  };
-}
-
-const _up = new THREE.Vector3(0, 1, 0);
-const _dir = new THREE.Vector3();
-const _mid = new THREE.Vector3();
-
-function alignSegmentBetween(
-  mesh: THREE.Object3D,
-  a: THREE.Vector3,
-  b: THREE.Vector3
-): number {
-  _dir.subVectors(b, a);
-  const len = _dir.length();
-  _mid.addVectors(a, b).multiplyScalar(0.5);
-  mesh.position.copy(_mid);
-  if (len > 1e-4) {
-    _dir.multiplyScalar(1 / len);
-    mesh.quaternion.setFromUnitVectors(_up, _dir);
-  }
-  return len;
-}
-
-/**
- * Builds a realistic high-resolution sculpted 3D teenage Indian school student
- * featuring:
- *  - Continuous anatomical sculpted head/face/neck BufferGeometry (no bobblehead or primitives)
- *  - 1024×1024 UV-aligned realistic face PBR maps (pores, blush, feathered brows, lips, hairline)
- *  - 150+ layered alpha-cutout curved wavy hair cards (no plastic macaroni tubes)
- *  - Sculpted continuous cotton school shirt with real fabric folds, yoke seam, buttons & striped tie
- *  - Seamless sculpted arms, anatomical palms, 3-segment tapered fingers & subtle fingernails
- */
-function buildStudent(opts: BuildStudentOptions): StudentRig {
-  const rand = seededRand(opts.seed);
-  const disposables: Array<{ dispose: () => void }> = [];
-  const track = <T extends { dispose: () => void }>(item: T): T => {
-    disposables.push(item);
-    return item;
-  };
-
-  // High-resolution procedural PBR texture sets
-  const faceTex = createFacePBRTextures(opts.role, opts.maxAnisotropy);
-  const hairTex = createHairCardTextures(opts.maxAnisotropy);
-  const shirtTex = createUniformShirtPBRTextures(opts.role, opts.maxAnisotropy);
-  const limbTex = createLimbSkinTextures(opts.skinBase, opts.maxAnisotropy, opts.seed + 31);
-  const eyeTex = track(createRealisticEyeTexture(opts.maxAnisotropy));
-  const tieTex = track(createUniformTieTexture(opts.maxAnisotropy));
-  disposables.push(faceTex, hairTex, shirtTex, limbTex);
-
-  const faceMat = track(
-    new THREE.MeshPhysicalMaterial({
-      map: faceTex.map,
-      bumpMap: faceTex.bumpMap,
-      bumpScale: 0.0018,
-      roughnessMap: faceTex.roughnessMap,
-      roughness: 1.0,
-      metalness: 0.0,
-      sheen: 0.24,
-      sheenRoughness: 0.72,
-      sheenColor: new THREE.Color(0xefb492),
-    })
-  );
-
-  const skinLimbMat = track(
-    new THREE.MeshPhysicalMaterial({
-      map: limbTex.map,
-      bumpMap: limbTex.bumpMap,
-      bumpScale: 0.0016,
-      roughness: 0.56,
-      metalness: 0.0,
-      sheen: 0.2,
-      sheenRoughness: 0.72,
-      sheenColor: new THREE.Color(0xeeb08d),
-    })
-  );
-
-  const skinShadowMat = track(
-    new THREE.MeshStandardMaterial({
-      color: new THREE.Color(opts.skinBase).multiplyScalar(0.78),
-      roughness: 0.64,
-      metalness: 0.0,
-    })
-  );
-
-  const nailMat = track(
-    new THREE.MeshPhysicalMaterial({
-      color: 0xe6c3ae,
-      roughness: 0.22,
-      metalness: 0.0,
-      clearcoat: 0.5,
-      clearcoatRoughness: 0.22,
-    })
-  );
-
-  const shirtMat = track(
-    new THREE.MeshPhysicalMaterial({
-      color: opts.shirtTint,
-      map: shirtTex.map,
-      bumpMap: shirtTex.bumpMap,
-      bumpScale: 0.0036,
-      roughness: 0.88,
-      metalness: 0.0,
-      sheen: 0.45,
-      sheenRoughness: 0.85,
-      sheenColor: new THREE.Color(0xe6ecf8),
-    })
-  );
-
-  const shirtSolidMat = track(
-    new THREE.MeshPhysicalMaterial({
-      color: 0xf1f4fa,
-      bumpMap: shirtTex.bumpMap,
-      bumpScale: 0.0028,
-      roughness: 0.88,
-      metalness: 0.0,
-      sheen: 0.4,
-      sheenRoughness: 0.85,
-      sheenColor: new THREE.Color(0xe5ebf8),
-    })
-  );
-
-  const shirtDarkMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0xd0d8e6,
-      roughness: 0.92,
-      metalness: 0.0,
-    })
-  );
-
-  const sleeveInsideMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0x9aa4b6,
-      roughness: 0.96,
-      side: THREE.BackSide,
-    })
-  );
-
-  // Alpha-cutout hair cards: renders in opaque/cutout pass (ZERO flicker or sorting bugs!)
-  const hairCardMat = track(
-    new THREE.MeshPhysicalMaterial({
-      map: hairTex.map,
-      alphaMap: hairTex.alphaMap,
-      bumpMap: hairTex.bumpMap,
-      bumpScale: 0.0055,
-      alphaTest: 0.24,
-      side: THREE.DoubleSide,
-      roughness: 0.52,
-      metalness: 0.08,
-      sheen: 0.55,
-      sheenRoughness: 0.48,
-      sheenColor: new THREE.Color(0x6b5040),
-    })
-  );
-
-  const hairCoreMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0x15100e,
-      bumpMap: hairTex.bumpMap,
-      bumpScale: 0.005,
-      roughness: 0.68,
-      metalness: 0.04,
-    })
-  );
-
-  const eyeBallMat = track(
-    new THREE.MeshPhysicalMaterial({
-      map: eyeTex,
-      roughness: 0.06,
-      metalness: 0.0,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.03,
-    })
-  );
-
-  const tieMat = track(
-    new THREE.MeshPhysicalMaterial({
-      map: tieTex,
-      roughness: 0.56,
-      metalness: 0.04,
-      sheen: 0.35,
-      sheenRoughness: 0.55,
-      sheenColor: new THREE.Color(0x527cc0),
-    })
-  );
-
-  const pantsMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0x1c263b,
-      roughness: 0.9,
-      metalness: 0.0,
-    })
-  );
-
+  isSoftwareGl: boolean;
+  isMobile: boolean;
+  deferLoad?: boolean;
+  onProgress?: (fraction: number) => void;
+  onLoaded?: (role: 'player' | 'opponent', meta: { animations: string[]; url: string }) => void;
+  onError?: (role: 'player' | 'opponent', message: string) => void;
+}): { rig: StudentRig; updateMixer: (dt: number) => void } {
   const group = new THREE.Group();
+  group.name = `student_${opts.role}_root`;
+  group.position.copy(opts.position);
+  group.rotation.y = opts.rotationY;
 
-  // Hip-anchored torso group (world hip height y ≈ 0.56 above floor)
+  const modelRoot = new THREE.Group();
+  modelRoot.name = `student_${opts.role}_model`;
+  group.add(modelRoot);
+
+  // Empty structural placeholders (zero visible geometry) for safe typing while GLB loads
   const torsoGroup = new THREE.Group();
-  torsoGroup.position.set(0, 0.56, 0);
-  group.add(torsoGroup);
+  const dummyHead = new THREE.Object3D();
+  const dummyRightArm = new THREE.Object3D();
+  const dummyLeftArm = new THREE.Object3D();
 
-  // Seated navy school trousers base
-  const hipsGeo = track(
-    new THREE.LatheGeometry(
-      [
-        new THREE.Vector2(0.001, -0.14),
-        new THREE.Vector2(0.155, -0.12),
-        new THREE.Vector2(0.172, -0.02),
-        new THREE.Vector2(0.16, 0.08),
-        new THREE.Vector2(0.001, 0.09),
-      ],
-      22
-    )
-  );
-  const hips = new THREE.Mesh(hipsGeo, pantsMat);
-  hips.scale.set(1.16, 1.0, 0.80);
-  hips.position.set(0, -0.02, 0.02);
-  torsoGroup.add(hips);
+  let loaded = false;
+  let disposed = false;
+  let loadError: string | null = null;
+  let loadAttempt = 0;
+  let animationNames: string[] = [];
+  let mixer: THREE.AnimationMixer | null = null;
+  let loadedScene: THREE.Object3D | null = null;
 
-  // ------------------------------------------------------------------
-  // 1. SCULPTED CONTINUOUS WHITE UNIFORM SHIRT TORSO + COLLAR + TIE
-  // ------------------------------------------------------------------
-  const torsoMesh = new THREE.Mesh(
-    track(createSculptedShirtTorsoGeometry(opts.role, 56, 36)),
-    shirtMat
-  );
-  torsoMesh.castShadow = true;
-  torsoMesh.receiveShadow = true;
-  torsoGroup.add(torsoMesh);
+  const bones: Record<string, THREE.Object3D | undefined> = {};
+  const morphs = new Map<string, MorphBinding[]>();
 
-  // Folded shirt collar band wrapping snugly around neck opening
-  const collarBandGeo = track(new THREE.CylinderGeometry(0.072, 0.082, 0.046, 32, 1, true));
-  const collarBand = new THREE.Mesh(collarBandGeo, shirtSolidMat);
-  collarBand.scale.set(1.04, 1.0, 0.98);
-  collarBand.position.set(0, 0.548, -0.004);
-  collarBand.rotation.x = 0.08;
-  torsoGroup.add(collarBand);
+  let currentMood: ExpressionMood = 'focused';
+  let currentBlink = 0;
+  const morphCurrent: Record<string, number> = {};
 
-  // Outer folded collar turnover lip (cleanly hugs nape — clearly visible on player!)
-  const collarRim = new THREE.Mesh(
-    track(new THREE.TorusGeometry(0.079, 0.015, 10, 32, Math.PI * 1.66)),
-    shirtSolidMat
-  );
-  collarRim.rotation.x = Math.PI / 2 - 0.14;
-  collarRim.rotation.z = Math.PI * 0.67;
-  collarRim.position.set(0, 0.546, -0.006);
-  torsoGroup.add(collarRim);
-
-  // Pointed front collar wings (beveled ExtrudeGeometry fitted flat against chest slope)
-  const flapShape = new THREE.Shape();
-  flapShape.moveTo(0, 0);
-  flapShape.lineTo(0.068, 0.014);
-  flapShape.lineTo(0.056, -0.058);
-  flapShape.lineTo(0.010, -0.032);
-  flapShape.closePath();
-  const flapGeo = track(
-    new THREE.ExtrudeGeometry(flapShape, {
-      depth: 0.006,
-      bevelEnabled: true,
-      bevelSize: 0.0018,
-      bevelThickness: 0.0018,
-      bevelSegments: 2,
-    })
-  );
-  const flapR = new THREE.Mesh(flapGeo, shirtSolidMat);
-  flapR.scale.x = -1;
-  flapR.position.set(-0.01, 0.544, 0.068);
-  flapR.rotation.set(-0.24, 0.42, 0.16);
-  const flapL = new THREE.Mesh(flapGeo, shirtSolidMat);
-  flapL.position.set(0.01, 0.544, 0.068);
-  flapL.rotation.set(-0.24, -0.42, -0.16);
-  torsoGroup.add(flapR, flapL);
-
-  // Blue & white diagonal striped school uniform tie
-  if (opts.withFullTie) {
-    // Full tie knot tucked slightly loose under collar (matches reference boy!)
-    const knot = new THREE.Mesh(track(new THREE.CylinderGeometry(0.022, 0.015, 0.042, 8)), tieMat);
-    knot.scale.set(1.05, 1, 0.68);
-    knot.position.set(0, 0.518, 0.078);
-    knot.rotation.x = 0.16;
-    torsoGroup.add(knot);
-
-    const bladeShape = new THREE.Shape();
-    bladeShape.moveTo(-0.014, 0);
-    bladeShape.lineTo(0.014, 0);
-    bladeShape.lineTo(0.034, -0.255);
-    bladeShape.lineTo(0, -0.305);
-    bladeShape.lineTo(-0.034, -0.255);
-    bladeShape.closePath();
-    const bladeGeo = track(
-      new THREE.ExtrudeGeometry(bladeShape, {
-        depth: 0.007,
-        bevelEnabled: true,
-        bevelSize: 0.0018,
-        bevelThickness: 0.0018,
-        bevelSegments: 2,
-      })
-    );
-    const blade = new THREE.Mesh(bladeGeo, tieMat);
-    blade.position.set(0.004, 0.504, 0.094);
-    blade.rotation.set(-0.18, 0, 0.035);
-    blade.castShadow = true;
-    torsoGroup.add(blade);
-  } else {
-    // Subtle navy-striped tie band peeking neatly under Player's folded back collar (exact reference detail!)
-    const napeBand = new THREE.Mesh(
-      track(new THREE.TorusGeometry(0.078, 0.0078, 8, 28, Math.PI * 1.48)),
-      tieMat
-    );
-    napeBand.rotation.x = Math.PI / 2 - 0.16;
-    napeBand.rotation.z = Math.PI * 0.76;
-    napeBand.position.set(0, 0.546, -0.014);
-    torsoGroup.add(napeBand);
-  }
-
-  // ------------------------------------------------------------------
-  // 2. CONTINUOUS SCULPTED HUMAN HEAD, EARS, REAL EYES & BLINKING LIDS
-  // ------------------------------------------------------------------
-  const headPivot = new THREE.Group();
-  headPivot.position.set(0, 0.542, -0.002);
-  torsoGroup.add(headPivot);
-
-  const headMesh = new THREE.Mesh(track(createSculptedHeadGeometry(88, 64)), faceMat);
-  headMesh.castShadow = true;
-  headMesh.receiveShadow = true;
-  headPivot.add(headMesh);
-
-  // Sculpted anatomical ears tucked cleanly on skull sides (Player's right ear prominently visible!)
-  [-1, 1].forEach((side) => {
-    const earGroup = new THREE.Group();
-    const outerCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(0, 0.022, 0.006),
-      new THREE.Vector3(side * 0.008, 0.028, -0.004),
-      new THREE.Vector3(side * 0.011, 0.006, -0.014),
-      new THREE.Vector3(side * 0.008, -0.018, -0.008),
-      new THREE.Vector3(side * 0.003, -0.028, 0.002),
-    ]);
-    const helix = new THREE.Mesh(
-      track(new THREE.TubeGeometry(outerCurve, 14, 0.0052, 7, false)),
-      skinLimbMat
-    );
-    const bowl = new THREE.Mesh(track(new THREE.SphereGeometry(0.019, 12, 10)), skinShadowMat);
-    bowl.scale.set(0.28, 1.15, 0.68);
-    bowl.position.set(side * 0.001, -0.002, -0.003);
-    const tragus = new THREE.Mesh(track(new THREE.SphereGeometry(0.0065, 8, 8)), skinLimbMat);
-    tragus.scale.set(0.65, 1.1, 0.85);
-    tragus.position.set(side * 0.004, -0.005, 0.009);
-    const lobe = new THREE.Mesh(track(new THREE.SphereGeometry(0.0085, 8, 8)), skinLimbMat);
-    lobe.scale.set(0.6, 0.9, 0.82);
-    lobe.position.set(side * 0.003, -0.025, 0.001);
-    earGroup.add(bowl, helix, tragus, lobe);
-    earGroup.position.set(side * 0.060, 0.120, -0.002);
-    earGroup.rotation.y = side * -0.26;
-    earGroup.rotation.z = side * -0.08;
-    headPivot.add(earGroup);
-  });
-
-  // Glossy realistic eyeballs nested right inside the sculpted orbital sockets!
-  const eyelids: THREE.Group[] = [];
-  const eyeBallGeo = track(new THREE.SphereGeometry(0.0124, 22, 16));
-  const lidGeo = track(
-    new THREE.SphereGeometry(0.0136, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.56)
-  );
-  const lashGeo = track(new THREE.TorusGeometry(0.0136, 0.0013, 6, 18, Math.PI * 0.82));
-  const lashMat = track(new THREE.MeshStandardMaterial({ color: 0x120c0a, roughness: 0.72 }));
-
-  [-1, 1].forEach((side) => {
-    const ex = side * 0.0228;
-    const ey = 0.1395;
-    const ez = 0.0762;
-
-    const eyeBall = new THREE.Mesh(eyeBallGeo, eyeBallMat);
-    eyeBall.position.set(ex, ey, ez);
-    // SphereGeometry UV center (u=0.5, v=0.5) faces +X -> rotate -PI/2 around Y to face +Z!
-    eyeBall.rotation.y = -Math.PI / 2;
-    headPivot.add(eyeBall);
-
-    // Thin curved skin upper eyelid for natural smooth blinking
-    const lidPivot = new THREE.Group();
-    lidPivot.position.set(ex, ey, ez);
-    const lidMesh = new THREE.Mesh(lidGeo, skinLimbMat);
-    lidMesh.scale.set(1.06, 1.0, 1.04);
-    const lash = new THREE.Mesh(lashGeo, lashMat);
-    lash.rotation.set(Math.PI * 0.52, 0, Math.PI * 0.09);
-    lash.position.set(0, -0.001, 0.002);
-    lidPivot.add(lidMesh, lash);
-    lidPivot.rotation.x = -0.32;
-    headPivot.add(lidPivot);
-    eyelids.push(lidPivot);
-  });
-
-  // ------------------------------------------------------------------
-  // 3. LAYERED ALPHA-CUTOUT CURVED HAIR CARDS (155+ feathery dark wavy cards!)
-  // ------------------------------------------------------------------
-  // Close-hugging inner dark hair shell prevents any scalp peek-through at grazing angles
-  const hairShellGeo = track(
-    new THREE.SphereGeometry(0.088, 28, 20, 0, Math.PI * 2, 0, Math.PI * 0.65)
-  );
-  const hairShell = new THREE.Mesh(hairShellGeo, hairCoreMat);
-  hairShell.scale.set(0.94, 1.08, 1.12);
-  hairShell.position.set(0, 0.172, -0.015);
-  hairShell.castShadow = true;
-  headPivot.add(hairShell);
-
-  // Back nape volume shell matching curved skull occiput
-  const backShell = new THREE.Mesh(track(new THREE.SphereGeometry(0.081, 22, 16)), hairCoreMat);
-  backShell.scale.set(0.91, 1.02, 0.88);
-  backShell.position.set(0, 0.148, -0.042);
-  headPivot.add(backShell);
-
-  // Build 4 slightly varied curved hair card geometries to share efficiently (low GPU memory!)
-  const cardGeos = [
-    track(createHairCardGeometry(0.088, 0.044, 0.014, 0.007, 1.8, 6)),
-    track(createHairCardGeometry(0.074, 0.038, 0.018, 0.009, 2.2, 6)),
-    track(createHairCardGeometry(0.064, 0.034, 0.012, 0.006, 1.6, 5)),
-    track(createHairCardGeometry(0.098, 0.050, 0.022, 0.010, 2.0, 7)),
-  ];
-
-  const addHairCard = (
-    origin: THREE.Vector3,
-    normal: THREE.Vector3,
-    flowDir: THREE.Vector3,
-    geoIdx: number,
-    scale = 1.0
-  ) => {
-    const mesh = new THREE.Mesh(cardGeos[geoIdx], hairCardMat);
-    mesh.position.copy(origin);
-    mesh.scale.setScalar(scale);
-
-    // Local +Z = flowDir (direction hair drapes), Local +Y = outward scalp normal
-    const zAxis = flowDir.clone().normalize();
-    const xAxis = new THREE.Vector3().crossVectors(normal, zAxis);
-    if (xAxis.lengthSq() < 1e-4) {
-      xAxis.set(1, 0, 0).cross(zAxis);
-    }
-    xAxis.normalize();
-    const yAxis = new THREE.Vector3().crossVectors(zAxis, xAxis).normalize();
-    const m = new THREE.Matrix4().makeBasis(xAxis, yAxis, zAxis);
-    mesh.quaternion.setFromRotationMatrix(m);
-    mesh.castShadow = true;
-    headPivot.add(mesh);
-  };
-
-  // Crown & tousled wavy top layer (sweeping slightly forward-right like reference boy!)
-  for (let i = 0; i < 42; i++) {
-    const t = i / 42;
-    const az = (rand() - 0.5) * Math.PI * 1.9;
-    const el = 0.25 + Math.pow(rand(), 0.72) * 0.92; // near crown top
-    const r = 0.082 + rand() * 0.008;
-    const ox = Math.sin(az) * Math.cos(el) * r * 0.96;
-    const oy = 0.172 + Math.sin(el) * r * 1.04;
-    const oz = -0.012 + Math.cos(az) * Math.cos(el) * r * 1.12;
-    const nrm = new THREE.Vector3(ox, oy - 0.16, oz).normalize();
-    // Natural tousled wave direction sweeping slightly forward & rightward
-    const flow = new THREE.Vector3(
-      0.28 + Math.sin(t * 14) * 0.35 + ox * 1.5,
-      -0.25 - rand() * 0.32,
-      0.55 + (rand() - 0.3) * 0.45
-    ).normalize();
-    addHairCard(new THREE.Vector3(ox, oy, oz), nrm, flow, i % 4, 0.85 + rand() * 0.35);
-  }
-
-  // Thick layered wavy BACK-OF-HEAD & NAPE curls (hero close-up detail for Player!)
-  for (let row = 0; row < 5; row++) {
-    const rowCount = row < 3 ? 13 : 10;
-    const baseY = 0.218 - row * 0.032;
-    const rowRadius = row === 4 ? 0.072 : 0.086 + (row % 2) * 0.005;
-    for (let j = 0; j < rowCount; j++) {
-      const f = j / (rowCount - 1) - 0.5;
-      const az = Math.PI + f * (row < 3 ? 2.45 : 1.78) + (rand() - 0.5) * 0.18;
-      const ox = Math.sin(az) * rowRadius * 0.94;
-      const oz = -0.016 + Math.cos(az) * rowRadius * 1.08;
-      const oy = baseY + (rand() - 0.5) * 0.014;
-      const nrm = new THREE.Vector3(ox, (oy - 0.15) * 0.5, oz).normalize();
-      // Drape wavy curls slightly downward & diagonally inward/outward like real wavy hair
-      const flow = new THREE.Vector3(
-        (rand() - 0.5) * 0.45 + Math.sin(j * 1.9 + row) * 0.25,
-        -0.88 - rand() * 0.2,
-        -0.18 + (rand() - 0.5) * 0.22
-      ).normalize();
-      addHairCard(new THREE.Vector3(ox, oy, oz), nrm, flow, (j + row) % 4, row === 4 ? 0.68 : 0.82 + rand() * 0.3);
-    }
-  }
-
-  // Soft wispy FOREHEAD FRINGE tumbling naturally above brows (matching opponent!)
-  for (let i = 0; i < 24; i++) {
-    const f = i / 23 - 0.5;
-    const az = f * 1.25 + (rand() - 0.5) * 0.12;
-    const ox = Math.sin(az) * 0.072;
-    const oz = 0.068 + Math.cos(az) * 0.022;
-    const oy = 0.228 - Math.abs(f) * 0.028 + rand() * 0.012;
-    const nrm = new THREE.Vector3(ox * 0.8, 0.35, 1.0).normalize();
-    const flow = new THREE.Vector3(
-      0.32 + f * 0.45 + (rand() - 0.5) * 0.22,
-      -0.78 - rand() * 0.25,
-      0.24 + rand() * 0.16
-    ).normalize();
-    addHairCard(new THREE.Vector3(ox, oy, oz), nrm, flow, i % 3, 0.62 + rand() * 0.28);
-  }
-
-  // Tapered TEMPLE & SIDEBURN wisps cleanly framing both ears
-  [-1, 1].forEach((side) => {
-    for (let i = 0; i < 12; i++) {
-      const oy = 0.21 - i * 0.0085 + (rand() - 0.5) * 0.008;
-      const oz = 0.025 - (i % 3) * 0.018;
-      const ox = side * (0.074 + (i % 2) * 0.004);
-      const nrm = new THREE.Vector3(side, 0.15, oz * 2).normalize();
-      const flow = new THREE.Vector3(side * 0.06, -0.94, -0.22 + (rand() - 0.5) * 0.25).normalize();
-      addHairCard(new THREE.Vector3(ox, oy, oz), nrm, flow, i % 3, 0.48 + rand() * 0.22);
-    }
-  });
-
-  // ------------------------------------------------------------------
-  // 4. SEAMLESS SCULPTED ARMS, HOLLOW SHORT SLEEVES, PALMS & FINGERS
-  //    (Real human proportions: character faces +Z => RIGHT = -X, LEFT = +X)
-  // ------------------------------------------------------------------
-  let indexFingerPivotRef: THREE.Group | null = null;
-
-  const buildArm = (armOpts: {
-    shoulder: THREE.Vector3;
-    elbow: THREE.Vector3;
-    wrist: THREE.Vector3;
-    handYaw: number;
-    handPitch: number;
-    isFlickHand: boolean;
-    curlScale: number;
-    side: -1 | 1;
-  }): THREE.Group => {
-    const pivot = new THREE.Group();
-    pivot.position.copy(armOpts.shoulder);
-
-    const pS = new THREE.Vector3(0, 0, 0);
-    const pE = armOpts.elbow.clone().sub(armOpts.shoulder);
-    const pW = armOpts.wrist.clone().sub(armOpts.shoulder);
-
-    // Smooth fabric shoulder deltoid cap blending seamlessly out of sculpted shirt torso
-    const shoulderCap = new THREE.Mesh(track(new THREE.SphereGeometry(0.064, 18, 14)), shirtSolidMat);
-    shoulderCap.scale.set(0.95, 0.96, 1.06);
-    shoulderCap.castShadow = true;
-    pivot.add(shoulderCap);
-
-    // Open-ended short uniform sleeve with inner dark shadow lining + stitched hem cuff
-    const sleeveEnd = pS.clone().lerp(pE, 0.62);
-    const sleeveLen = pS.distanceTo(sleeveEnd);
-    const sleeveOuter = new THREE.Mesh(
-      track(createSculptedLimbGeometry(0.064, 0.062, 0.058, sleeveLen, 1.02, 0.98, 22, 10)),
-      shirtSolidMat
-    );
-    alignSegmentBetween(sleeveOuter, sleeveEnd, pS);
-    sleeveOuter.castShadow = true;
-    pivot.add(sleeveOuter);
-
-    const sleeveIn = new THREE.Mesh(
-      track(createSculptedLimbGeometry(0.060, 0.058, 0.055, sleeveLen * 0.45, 1.0, 0.96, 18, 4)),
-      sleeveInsideMat
-    );
-    alignSegmentBetween(sleeveIn, sleeveEnd, pS.clone().lerp(sleeveEnd, 0.55));
-    pivot.add(sleeveIn);
-
-    const cuffGeo = track(new THREE.TorusGeometry(0.058, 0.0055, 8, 24));
-    cuffGeo.rotateX(Math.PI / 2);
-    const cuff = new THREE.Mesh(cuffGeo, shirtDarkMat);
-    alignSegmentBetween(cuff, sleeveEnd.clone().lerp(pE, 0.04), sleeveEnd);
-    pivot.add(cuff);
-
-    // Seamless anatomical upper arm skin emerging cleanly from inside sleeve
-    const upperStart = pS.clone().lerp(pE, 0.40);
-    const upperLen = upperStart.distanceTo(pE);
-    const upperMesh = new THREE.Mesh(
-      track(createSculptedLimbGeometry(0.048, 0.045, 0.039, upperLen, 1.0, 0.96, 20, 10)),
-      skinLimbMat
-    );
-    alignSegmentBetween(upperMesh, pE, upperStart);
-    upperMesh.castShadow = true;
-    pivot.add(upperMesh);
-
-    // Smooth elbow joint contour
-    const elbowJoint = new THREE.Mesh(track(new THREE.SphereGeometry(0.039, 14, 12)), skinLimbMat);
-    elbowJoint.position.copy(pE);
-    pivot.add(elbowJoint);
-
-    // Seamless anatomical forearm (fuller brachioradialis near elbow tapering cleanly to wrist!)
-    const foreLen = pE.distanceTo(pW);
-    const foreMesh = new THREE.Mesh(
-      track(createSculptedLimbGeometry(0.0255, 0.040, 0.0385, foreLen, 1.06, 0.88, 22, 14)),
-      skinLimbMat
-    );
-    alignSegmentBetween(foreMesh, pW, pE);
-    foreMesh.castShadow = true;
-    pivot.add(foreMesh);
-
-    // Anatomical hand group attached at wrist
-    const handGroup = new THREE.Group();
-    handGroup.position.copy(pW);
-    handGroup.rotation.set(armOpts.handPitch, armOpts.handYaw, 0);
-    pivot.add(handGroup);
-
-    // Rounded wrist bone transition
-    const wristJoint = new THREE.Mesh(track(new THREE.SphereGeometry(0.025, 14, 10)), skinLimbMat);
-    wristJoint.scale.set(1.12, 0.72, 1.02);
-    handGroup.add(wristJoint);
-
-    // Sculpted rounded palm with soft dorsal metacarpal curve
-    const palmShape = new THREE.Shape();
-    palmShape.moveTo(-0.027, 0);
-    palmShape.lineTo(0.027, 0);
-    palmShape.quadraticCurveTo(0.039, 0.036, 0.034, 0.070);
-    palmShape.quadraticCurveTo(0, 0.080, -0.034, 0.070);
-    palmShape.quadraticCurveTo(-0.039, 0.036, -0.027, 0);
-    const palmGeo = track(
-      new THREE.ExtrudeGeometry(palmShape, {
-        depth: 0.015,
-        bevelEnabled: true,
-        bevelSize: 0.006,
-        bevelThickness: 0.006,
-        bevelSegments: 3,
-      })
-    );
-    palmGeo.rotateX(Math.PI / 2);
-    const palm = new THREE.Mesh(palmGeo, skinLimbMat);
-    palm.position.set(0, 0.011, 0.004);
-    palm.castShadow = true;
-    handGroup.add(palm);
-
-    // Subtle soft knuckle ridge bumps along dorsal hand
-    const knuckleGeo = track(new THREE.SphereGeometry(0.0085, 8, 6));
-    [-0.023, -0.008, 0.007, 0.022].forEach((kx) => {
-      const k = new THREE.Mesh(knuckleGeo, skinLimbMat);
-      k.scale.set(1.0, 0.72, 1.15);
-      k.position.set(armOpts.side * kx, 0.008, 0.072);
-      handGroup.add(k);
-    });
-
-    // 4 tapered 3-segment anatomical fingers with subtle glossy keratin fingernails!
-    const nailGeo = track(new THREE.BoxGeometry(0.0078, 0.0022, 0.0095));
-    const fingers = [
-      { x: armOpts.side * -0.023, l1: 0.031, l2: 0.022, l3: 0.017, isIndex: true },
-      { x: armOpts.side * -0.008, l1: 0.034, l2: 0.024, l3: 0.018, isIndex: false },
-      { x: armOpts.side * 0.007, l1: 0.032, l2: 0.022, l3: 0.017, isIndex: false },
-      { x: armOpts.side * 0.022, l1: 0.025, l2: 0.018, l3: 0.014, isIndex: false },
-    ];
-    fingers.forEach((f) => {
-      const fPivot = new THREE.Group();
-      fPivot.position.set(f.x, 0.005, 0.074);
-
-      const s1 = new THREE.Mesh(
-        track(createSculptedLimbGeometry(0.0072, 0.0068, 0.0064, f.l1, 1.0, 0.92, 10, 4)),
-        skinLimbMat
-      );
-      s1.rotation.x = Math.PI / 2;
-      s1.position.z = f.l1 * 0.5;
-      s1.castShadow = true;
-      fPivot.add(s1);
-
-      const p2 = new THREE.Group();
-      p2.position.z = f.l1;
-      const s2 = new THREE.Mesh(
-        track(createSculptedLimbGeometry(0.0062, 0.0059, 0.0056, f.l2, 1.0, 0.9, 10, 4)),
-        skinLimbMat
-      );
-      s2.rotation.x = Math.PI / 2;
-      s2.position.z = f.l2 * 0.5;
-      p2.add(s2);
-
-      const p3 = new THREE.Group();
-      p3.position.z = f.l2;
-      const s3 = new THREE.Mesh(
-        track(createSculptedLimbGeometry(0.0046, 0.0054, 0.0056, f.l3, 1.0, 0.84, 10, 4)),
-        skinLimbMat
-      );
-      s3.rotation.x = Math.PI / 2;
-      s3.position.z = f.l3 * 0.5;
-      const tip = new THREE.Mesh(track(new THREE.SphereGeometry(0.0048, 8, 6)), skinLimbMat);
-      tip.scale.set(1.0, 0.8, 1.15);
-      tip.position.z = f.l3;
-      const nail = new THREE.Mesh(nailGeo, nailMat);
-      nail.position.set(0, 0.0046, f.l3 * 0.62);
-      p3.add(s3, tip, nail);
-      p2.add(p3);
-      fPivot.add(p2);
-
-      if (armOpts.isFlickHand && f.isIndex) {
-        // Opponent's index finger poised naturally over his blue pen to flick!
-        fPivot.rotation.x = 0.20;
-        p2.rotation.x = 0.28;
-        p3.rotation.x = 0.20;
-        indexFingerPivotRef = fPivot;
-      } else {
-        fPivot.rotation.x = 0.42 * armOpts.curlScale;
-        p2.rotation.x = 0.55 * armOpts.curlScale;
-        p3.rotation.x = 0.35 * armOpts.curlScale;
+  const setMorphWeight = (name: string, weight: number) => {
+    const bindings = morphs.get(name);
+    if (!bindings) return;
+    const clamped = Math.max(0, Math.min(1, weight));
+    for (const b of bindings) {
+      if (b.mesh.morphTargetInfluences) {
+        b.mesh.morphTargetInfluences[b.index] = clamped;
       }
-      handGroup.add(fPivot);
-    });
-
-    // Opposable sculpted thumb with subtle thumbnail
-    const thumbPivot = new THREE.Group();
-    thumbPivot.position.set(armOpts.side * -0.031, 0.003, 0.030);
-    thumbPivot.rotation.set(0.24, armOpts.side * -0.58, 0);
-    const thumbS = new THREE.Mesh(
-      track(createSculptedLimbGeometry(0.0066, 0.0080, 0.0092, 0.044, 1.0, 0.88, 10, 4)),
-      skinLimbMat
-    );
-    thumbS.rotation.x = Math.PI / 2;
-    thumbS.position.z = 0.022;
-    const thumbTip = new THREE.Mesh(track(new THREE.SphereGeometry(0.0066, 8, 6)), skinLimbMat);
-    thumbTip.position.z = 0.044;
-    const tNail = new THREE.Mesh(nailGeo, nailMat);
-    tNail.scale.set(1.05, 1.0, 0.92);
-    tNail.position.set(0, 0.0058, 0.036);
-    thumbPivot.add(thumbS, thumbTip, tNail);
-    handGroup.add(thumbPivot);
-
-    return pivot;
+    }
   };
 
-  // Grounded natural poses matching the reference framing closely
-  let baseTorsoRotX = 0.10;
-  let baseHeadRotX = 0;
-  let baseHeadRotY = 0;
-  let rightArmPivot: THREE.Group;
-  let leftArmPivot: THREE.Group;
+  const applyFacialMorphs = (dt: number) => {
+    if (!loaded) return;
+    const targets: Record<string, number> = {
+      eyeBlinkLeft: currentBlink,
+      eyeBlinkRight: currentBlink,
+      eyeWideLeft: 0,
+      eyeWideRight: 0,
+      eyeSquintLeft: 0,
+      eyeSquintRight: 0,
+      browDownLeft: 0,
+      browDownRight: 0,
+      browInnerUp: 0,
+      browOuterUpLeft: 0,
+      browOuterUpRight: 0,
+      mouthSmile: 0,
+      mouthFrown: 0,
+      mouthPress: 0,
+      jawOpen: 0,
+    };
 
-  if (opts.role === 'player') {
-    baseTorsoRotX = 0.13;
-    baseHeadRotX = -0.20;
-    baseHeadRotY = -0.28; // clean natural right ear & warm jaw/cheek profile!
-    torsoGroup.rotation.x = baseTorsoRotX;
-    headPivot.rotation.set(baseHeadRotX, baseHeadRotY, 0);
+    if (currentMood === 'focused') {
+      targets.browDownLeft = 0.22;
+      targets.browDownRight = 0.22;
+      targets.eyeSquintLeft = 0.1;
+      targets.eyeSquintRight = 0.1;
+      targets.mouthPress = 0.14;
+    } else if (currentMood === 'happy') {
+      targets.mouthSmile = 0.9;
+      targets.browOuterUpLeft = 0.35;
+      targets.browOuterUpRight = 0.35;
+      targets.eyeSquintLeft = 0.24;
+      targets.eyeSquintRight = 0.24;
+      targets.jawOpen = 0.18;
+    } else if (currentMood === 'disappointed') {
+      targets.mouthFrown = 0.72;
+      targets.browInnerUp = 0.62;
+      targets.browDownLeft = 0.2;
+      targets.browDownRight = 0.2;
+    } else if (currentMood === 'surprised') {
+      targets.eyeWideLeft = 0.78;
+      targets.eyeWideRight = 0.78;
+      targets.browOuterUpLeft = 0.62;
+      targets.browOuterUpRight = 0.62;
+      targets.browInnerUp = 0.45;
+      targets.jawOpen = 0.32;
+    }
 
-    // Exact torso-pitch-compensated Y so palms sit flush on DESK_TOP_Y (0.74)!
-    rightArmPivot = buildArm({
-      shoulder: new THREE.Vector3(-0.21, 0.445, 0.005),
-      elbow: new THREE.Vector3(-0.33, 0.252, 0.23),
-      wrist: new THREE.Vector3(-0.38, 0.200, 0.49),
-      handYaw: 0.22,
-      handPitch: -0.06,
-      isFlickHand: false,
-      curlScale: 0.92,
-      side: -1,
-    });
-    leftArmPivot = buildArm({
-      shoulder: new THREE.Vector3(0.21, 0.445, 0.005),
-      elbow: new THREE.Vector3(0.29, 0.247, 0.19),
-      wrist: new THREE.Vector3(0.20, 0.192, 0.43),
-      handYaw: -0.26,
-      handPitch: -0.06,
-      isFlickHand: false,
-      curlScale: 0.95,
-      side: 1,
-    });
-  } else {
-    baseTorsoRotX = 0.19;
-    baseHeadRotX = 0.30;
-    baseHeadRotY = 0.05;
-    torsoGroup.rotation.x = baseTorsoRotX;
-    headPivot.rotation.set(baseHeadRotX, baseHeadRotY, 0);
+    const damp = Math.min(1, dt * 10);
+    for (const [k, target] of Object.entries(targets)) {
+      if (k === 'eyeBlinkLeft' || k === 'eyeBlinkRight') {
+        setMorphWeight(k, target);
+      } else {
+        const prev = morphCurrent[k] ?? 0;
+        const next = prev + (target - prev) * damp;
+        morphCurrent[k] = next;
+        setMorphWeight(k, next);
+      }
+    }
+  };
 
-    // Opponent's right hand hovers cleanly at world y≈0.785 with index finger poised above blue pen!
-    rightArmPivot = buildArm({
-      shoulder: new THREE.Vector3(-0.205, 0.445, 0.005),
-      elbow: new THREE.Vector3(-0.26, 0.335, 0.31),
-      wrist: new THREE.Vector3(-0.175, 0.307, 0.565),
-      handYaw: -0.14,
-      handPitch: 0.08,
-      isFlickHand: true,
-      curlScale: 1.05,
-      side: -1,
-    });
-    leftArmPivot = buildArm({
-      shoulder: new THREE.Vector3(0.205, 0.445, 0.005),
-      elbow: new THREE.Vector3(0.29, 0.293, 0.25),
-      wrist: new THREE.Vector3(0.15, 0.255, 0.45),
-      handYaw: 0.44,
-      handPitch: -0.10,
-      isFlickHand: false,
-      curlScale: 0.96,
-      side: 1,
-    });
+  // Precomputed character orientation vectors
+  const fwd = new THREE.Vector3(Math.sin(opts.rotationY), 0, Math.cos(opts.rotationY));
+  const charRight = new THREE.Vector3(-Math.cos(opts.rotationY), 0, Math.sin(opts.rotationY));
+  const worldUp = new THREE.Vector3(0, 1, 0);
+
+  const applySeatedPose = (dt: number, state: StudentPoseTargets) => {
+    if (!loaded || !loadedScene) return;
+
+    const hips = bones['Hips'];
+    const spine = bones['Spine'];
+    const spine1 = bones['Spine1'];
+    const spine2 = bones['Spine2'];
+    const neck = bones['Neck'];
+    const head = bones['Head'];
+    const lUpLeg = bones['LeftUpLeg'];
+    const lLeg = bones['LeftLeg'];
+    const lFoot = bones['LeftFoot'];
+    const lToe = bones['LeftToeBase'];
+    const rUpLeg = bones['RightUpLeg'];
+    const rLeg = bones['RightLeg'];
+    const rFoot = bones['RightFoot'];
+    const rToe = bones['RightToeBase'];
+    const rArm = bones['RightArm'];
+    const rFore = bones['RightForeArm'];
+    const rHand = bones['RightHand'];
+    const lArm = bones['LeftArm'];
+    const lFore = bones['LeftForeArm'];
+    const lHand = bones['LeftHand'];
+    const rIdx1 = bones['RightHandIndex1'];
+    const rIdx2 = bones['RightHandIndex2'];
+
+    // 1. Anchor pelvis squarely on the wooden bench (keep subtle Idle micro-motion)
+    if (hips) {
+      _qA.setFromEuler(_euler.set(0, 0, 0));
+      hips.quaternion.slerp(_qA, 0.92);
+    }
+
+    group.updateMatrixWorld(true);
+    if (hips) {
+      hips.getWorldPosition(_vA);
+      modelRoot.position.y += SEATED_HIPS_Y + state.hipsBounceY - _vA.y;
+    }
+
+    // 2. Upright posture with gentle forward lean so eyes remain visible under the cap brim!
+    const totalLean = state.torsoLeanX;
+    if (spine) {
+      _qA.setFromEuler(_euler.set(totalLean * 0.42, 0, 0));
+      spine.quaternion.slerp(_qA, 0.88);
+    }
+    if (spine1) {
+      _qA.setFromEuler(_euler.set(totalLean * 0.30, 0, 0));
+      spine1.quaternion.slerp(_qA, 0.88);
+    }
+    if (spine2) {
+      _qA.setFromEuler(_euler.set(totalLean * 0.28, 0, 0));
+      spine2.quaternion.slerp(_qA, 0.88);
+    }
+
+    // 3. Neck & Head gaze (keep chin up enough on opponent so eyes & face clearly show below brim)
+    if (neck) {
+      _qA.setFromEuler(_euler.set(state.headPitch * 0.38, state.headYaw * 0.35, 0));
+      neck.quaternion.slerp(_qA, 0.9);
+    }
+    if (head) {
+      _qA.setFromEuler(_euler.set(state.headPitch * 0.62, state.headYaw * 0.65, 0));
+      head.quaternion.slerp(_qA, 0.92);
+    }
+
+    // 4. Legs bent into a natural 90° sitting posture beneath the desk shelf (y <= 0.48m)
+    aimBoneWorldDir(
+      group,
+      lUpLeg,
+      lLeg,
+      _vE.copy(fwd).addScaledVector(charRight, -0.10).addScaledVector(worldUp, -0.09)
+    );
+    aimBoneWorldDir(
+      group,
+      lLeg,
+      lFoot,
+      _vE.copy(worldUp).negate().addScaledVector(fwd, 0.08)
+    );
+    aimBoneWorldDir(
+      group,
+      lFoot,
+      lToe,
+      _vE.copy(fwd).addScaledVector(charRight, -0.05)
+    );
+
+    aimBoneWorldDir(
+      group,
+      rUpLeg,
+      rLeg,
+      _vE.copy(fwd).addScaledVector(charRight, 0.10).addScaledVector(worldUp, -0.09)
+    );
+    aimBoneWorldDir(
+      group,
+      rLeg,
+      rFoot,
+      _vE.copy(worldUp).negate().addScaledVector(fwd, 0.08)
+    );
+    aimBoneWorldDir(
+      group,
+      rFoot,
+      rToe,
+      _vE.copy(fwd).addScaledVector(charRight, 0.05)
+    );
+
+    // 5. Arms & hands: raised celebration OR natural palm-down resting beside each pen
+    if (state.isWinner && state.celebrateWave > 0) {
+      const wave = Math.sin(state.celebrateWave) * 0.25;
+      aimBoneWorldDir(
+        group,
+        rArm,
+        rFore,
+        _vE.copy(worldUp).multiplyScalar(0.85).addScaledVector(charRight, 0.45 + wave * 0.4).addScaledVector(fwd, 0.2)
+      );
+      aimBoneWorldDir(
+        group,
+        rFore,
+        rHand,
+        _vE.copy(worldUp).multiplyScalar(0.95).addScaledVector(charRight, -0.15 + wave).addScaledVector(fwd, 0.1)
+      );
+      aimBoneWorldDir(
+        group,
+        lArm,
+        lFore,
+        _vE.copy(worldUp).multiplyScalar(0.85).addScaledVector(charRight, -0.45 - wave * 0.4).addScaledVector(fwd, 0.2)
+      );
+      aimBoneWorldDir(
+        group,
+        lFore,
+        lHand,
+        _vE.copy(worldUp).multiplyScalar(0.95).addScaledVector(charRight, 0.15 - wave).addScaledVector(fwd, 0.1)
+      );
+    } else {
+      const rTarget = _vF
+        .copy(opts.handTargetRight)
+        .addScaledVector(worldUp, state.rightArmLift)
+        .addScaledVector(fwd, state.rightArmSwing);
+
+      group.updateMatrixWorld(true);
+      if (rArm && rFore && rHand) {
+        rArm.getWorldPosition(_vA);
+        _vE
+          .copy(rTarget)
+          .sub(_vA)
+          .addScaledVector(worldUp, -0.24)
+          .addScaledVector(charRight, 0.16);
+        aimBoneWorldDir(group, rArm, rFore, _vE);
+        group.updateMatrixWorld(true);
+        rFore.getWorldPosition(_vB);
+        aimBoneWorldDir(group, rFore, rHand, _vE.copy(rTarget).sub(_vB));
+      }
+
+      const lTarget = _vF
+        .copy(opts.handTargetLeft)
+        .addScaledVector(worldUp, state.leftArmLift);
+
+      group.updateMatrixWorld(true);
+      if (lArm && lFore && lHand) {
+        lArm.getWorldPosition(_vA);
+        _vE
+          .copy(lTarget)
+          .sub(_vA)
+          .addScaledVector(worldUp, -0.26)
+          .addScaledVector(charRight, -0.16);
+        aimBoneWorldDir(group, lArm, lFore, _vE);
+        group.updateMatrixWorld(true);
+        lFore.getWorldPosition(_vB);
+        aimBoneWorldDir(group, lFore, lHand, _vE.copy(lTarget).sub(_vB));
+      }
+
+      // Gently angle palms flat toward the walnut desk surface
+      if (rHand) {
+        const rMid = bones['RightHandMiddle1'];
+        if (rMid) {
+          aimBoneWorldDir(group, rHand, rMid, _vE.copy(fwd).addScaledVector(worldUp, -0.22));
+        }
+        rHand.rotation.z *= 0.35;
+      }
+      if (lHand) {
+        const lMid = bones['LeftHandMiddle1'];
+        if (lMid) {
+          aimBoneWorldDir(group, lHand, lMid, _vE.copy(fwd).addScaledVector(worldUp, -0.22));
+        }
+        lHand.rotation.z *= 0.35;
+      }
+      if (rIdx1) {
+        rIdx1.rotation.x = state.rightIndexCurl;
+      }
+      if (rIdx2) {
+        rIdx2.rotation.x = state.rightIndexCurl * 0.65;
+      }
+    }
+
+    // 6. Facial expressions & blinking via real GLB morph targets
+    applyFacialMorphs(dt);
+  };
+
+  const clearLoadedModel = () => {
+    if (mixer) {
+      mixer.stopAllAction();
+      mixer = null;
+    }
+    if (loadedScene) {
+      disposeObjectTree(loadedScene);
+      modelRoot.remove(loadedScene);
+      loadedScene = null;
+    }
+    Object.keys(bones).forEach((k) => delete bones[k]);
+    morphs.clear();
+    loaded = false;
+  };
+
+  const startLoad = () => {
+    clearLoadedModel();
+    loadError = null;
+    const myAttempt = ++loadAttempt;
+    opts.onProgress?.(0);
+
+    const loader = new GLTFLoader();
+    loader.load(
+      opts.url,
+      (gltf: GLTF) => {
+        if (disposed || myAttempt !== loadAttempt) {
+          disposeObjectTree(gltf.scene);
+          return;
+        }
+
+        const scene = gltf.scene;
+        loadedScene = scene;
+        scene.name = `${opts.role}_gltf_scene`;
+        scene.scale.setScalar(CHARACTER_SCALE);
+
+        let meshCount = 0;
+        let visibleMeshCount = 0;
+
+        scene.traverse((obj) => {
+          if (obj.name && (obj as THREE.Bone).isBone) {
+            bones[obj.name] = obj;
+          } else if (obj.name && !bones[obj.name]) {
+            bones[obj.name] = obj;
+          }
+
+          const mesh = obj as THREE.Mesh;
+          if (!mesh.isMesh) return;
+          meshCount++;
+
+          mesh.frustumCulled = false;
+          // Skip heavy skinned shadow-map pass on mobile & software GL to protect frame rate and VRAM
+          const useShadows = !opts.isSoftwareGl && !opts.isMobile;
+          mesh.castShadow = useShadows;
+          mesh.receiveShadow = useShadows;
+
+          const matList = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          let hideMesh = false;
+
+          for (const mat of matList) {
+            if (!mat) continue;
+            const matName = mat.name || '';
+
+            if (HIDDEN_OVERLAP_MATERIALS.has(matName)) {
+              hideMesh = true;
+              continue;
+            }
+
+            const std = mat as THREE.MeshStandardMaterial;
+            if (std.map) std.map.anisotropy = opts.maxAnisotropy;
+            if (std.normalMap) std.normalMap.anisotropy = opts.maxAnisotropy;
+
+            if (matName === 'Hair') {
+              std.alphaTest = 0.48;
+              std.transparent = false;
+              std.depthWrite = true;
+              std.side = THREE.DoubleSide;
+              std.polygonOffset = true;
+              std.polygonOffsetFactor = 1;
+              std.polygonOffsetUnits = 1;
+              std.envMapIntensity = 0.25;
+            } else if (matName === 'Cap' || matName === 'Cap underbrim') {
+              std.polygonOffset = true;
+              std.polygonOffsetFactor = -1;
+              std.polygonOffsetUnits = -1;
+              std.roughness = 0.88;
+              std.envMapIntensity = 0.25;
+            } else if (matName === 'Eyebrows' || matName === 'Eyelashes' || matName === 'Skin details') {
+              std.transparent = true;
+              std.depthWrite = false;
+              std.side = THREE.DoubleSide;
+              std.polygonOffset = true;
+              std.polygonOffsetFactor = -1;
+              std.polygonOffsetUnits = -1;
+              std.envMapIntensity = 0.25;
+            } else if (matName === 'Skin') {
+              std.roughness = 0.82;
+              std.metalness = 0.0;
+              std.envMapIntensity = 0.22;
+              // Gently reduce highlight blowout under warm sunlight without replacing textures
+              std.color.setHex(opts.role === 'opponent' ? 0xf2d9c6 : 0xf4dfd0);
+            } else if (matName === 'Eyes') {
+              std.roughness = 0.14;
+              std.envMapIntensity = 0.9;
+            } else if (matName === 'Outfit') {
+              std.roughness = 0.92;
+              std.metalness = 0.0;
+              std.envMapIntensity = 0.25;
+            } else {
+              std.envMapIntensity = 0.55;
+            }
+            std.needsUpdate = true;
+          }
+
+          if (hideMesh) {
+            mesh.visible = false;
+          } else {
+            mesh.visible = true;
+            visibleMeshCount++;
+          }
+
+          const skinned = obj as THREE.SkinnedMesh;
+          if (skinned.isSkinnedMesh && skinned.morphTargetDictionary && skinned.morphTargetInfluences) {
+            for (const [mName, idx] of Object.entries(skinned.morphTargetDictionary)) {
+              const arr = morphs.get(mName) ?? [];
+              arr.push({ mesh: skinned, index: idx });
+              morphs.set(mName, arr);
+            }
+          }
+        });
+
+        modelRoot.add(scene);
+
+        animationNames = gltf.animations.map((a) => a.name);
+        if (gltf.animations.length > 0) {
+          mixer = new THREE.AnimationMixer(scene);
+          const idleClip = gltf.animations.find((a) => a.name === 'Idle') ?? gltf.animations[0];
+          const action = mixer.clipAction(idleClip);
+          action.play();
+          mixer.update(opts.role === 'opponent' ? 1.15 : 0.0);
+        }
+
+        loaded = true;
+        opts.onProgress?.(1);
+
+        applySeatedPose(0.016, {
+          torsoLeanX: opts.baseTorsoRotX,
+          headPitch: opts.baseHeadRotX,
+          headYaw: 0,
+          rightArmLift: 0,
+          rightArmSwing: 0,
+          rightIndexCurl: 0.22,
+          leftArmLift: 0,
+          hipsBounceY: 0,
+          celebrateWave: 0,
+          isWinner: false,
+          isLoser: false,
+          expression: 'focused',
+          blink: 0,
+        });
+
+        console.info(
+          `[PenBattle3D] Loaded ${opts.role} model (${opts.url}): ${visibleMeshCount}/${meshCount} meshes visible, animations=[${animationNames.join(', ')}]`
+        );
+
+        opts.onLoaded?.(opts.role, {
+          animations: animationNames,
+          url: opts.url,
+        });
+      },
+      (xhr) => {
+        if (disposed || myAttempt !== loadAttempt) return;
+        if (xhr.total > 0) {
+          opts.onProgress?.(Math.min(0.99, xhr.loaded / xhr.total));
+        }
+      },
+      (err) => {
+        if (disposed || myAttempt !== loadAttempt) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        loadError = `Failed to load ${opts.role} character (${opts.url}): ${msg}`;
+        console.error(`[PenBattle3D] ${loadError}`);
+        opts.onError?.(opts.role, loadError);
+      }
+    );
+  };
+
+  if (!opts.deferLoad) {
+    startLoad();
   }
 
-  torsoGroup.add(leftArmPivot, rightArmPivot);
-
-  // Subtle natural expression hooks (kept organic — no cartoon floating brow/mouth bars!)
-  const dummyBrowL = new THREE.Group();
-  const dummyBrowR = new THREE.Group();
-  const dummyMouth = new THREE.Group();
-  let currentMood: StudentExpression = 'focused';
-
-  const setExpression = (mood: StudentExpression) => {
-    if (mood === currentMood) return;
-    currentMood = mood;
-    // Express mood subtly via natural eyelid aperture (widened when surprised, relaxed smile squint when happy!)
-    if (mood === 'surprised') {
-      eyelids.forEach((l) => {
-        l.rotation.x = -0.52;
+  const rig: StudentRig = {
+    group,
+    modelRoot,
+    torsoGroup,
+    headPivot: dummyHead,
+    rightArmPivot: dummyRightArm,
+    leftArmPivot: dummyLeftArm,
+    indexFingerPivot: null,
+    baseTorsoRotX: opts.baseTorsoRotX,
+    baseHeadRotX: opts.baseHeadRotX,
+    baseHeadRotY: 0,
+    baseRightArmRot: new THREE.Euler(0, 0, 0),
+    baseLeftArmRot: new THREE.Euler(0, 0, 0),
+    isLoaded: () => loaded,
+    getLoadError: () => loadError,
+    getAnimationNames: () => [...animationNames],
+    setExpression: (mood) => {
+      currentMood = mood;
+    },
+    setBlink: (amount) => {
+      currentBlink = amount;
+    },
+    applyPose: applySeatedPose,
+    getDebugInfo: (activeScene: THREE.Scene): StudentDebugInfo => {
+      let inScene = false;
+      let cur: THREE.Object3D | null = group;
+      while (cur) {
+        if (cur === activeScene) {
+          inScene = true;
+          break;
+        }
+        cur = cur.parent;
+      }
+      let meshCount = 0;
+      let visibleMeshCount = 0;
+      group.traverse((o) => {
+        if ((o as THREE.Mesh).isMesh) {
+          meshCount++;
+          if (o.visible) visibleMeshCount++;
+        }
       });
-    } else if (mood === 'happy') {
-      eyelids.forEach((l) => {
-        l.rotation.x = -0.18;
-      });
-    } else if (mood === 'disappointed') {
-      eyelids.forEach((l) => {
-        l.rotation.x = 0.04;
-      });
-    } else {
-      eyelids.forEach((l) => {
-        l.rotation.x = -0.32;
-      });
-    }
-  };
-
-  const setBlink = (amount: number) => {
-    const rest =
-      currentMood === 'surprised' ? -0.52 : currentMood === 'happy' ? -0.18 : currentMood === 'disappointed' ? 0.04 : -0.32;
-    const angle = THREE.MathUtils.lerp(rest, 0.72, THREE.MathUtils.clamp(amount, 0, 1));
-    for (let i = 0; i < eyelids.length; i++) {
-      eyelids[i].rotation.x = angle;
-    }
+      group.updateMatrixWorld(true);
+      let min: [number, number, number] | null = null;
+      let max: [number, number, number] | null = null;
+      if (loadedScene) {
+        _box.setFromObject(loadedScene);
+        if (!_box.isEmpty()) {
+          min = [+_box.min.x.toFixed(3), +_box.min.y.toFixed(3), +_box.min.z.toFixed(3)];
+          max = [+_box.max.x.toFixed(3), +_box.max.y.toFixed(3), +_box.max.z.toFixed(3)];
+        }
+      }
+      return {
+        role: opts.role,
+        url: opts.url,
+        loaded,
+        error: loadError,
+        inScene,
+        visible: group.visible,
+        position: [+group.position.x.toFixed(3), +group.position.y.toFixed(3), +group.position.z.toFixed(3)],
+        rotationY: +group.rotation.y.toFixed(3),
+        scale: loadedScene
+          ? [+loadedScene.scale.x.toFixed(3), +loadedScene.scale.y.toFixed(3), +loadedScene.scale.z.toFixed(3)]
+          : [1, 1, 1],
+        meshCount,
+        visibleMeshCount,
+        animationNames: [...animationNames],
+        worldBoundsMin: min,
+        worldBoundsMax: max,
+      };
+    },
+    reload: startLoad,
+    dispose: () => {
+      disposed = true;
+      clearLoadedModel();
+    },
   };
 
   return {
-    group,
-    headPivot,
-    rightArmPivot,
-    leftArmPivot,
-    torsoGroup,
-    indexFingerPivot: indexFingerPivotRef,
-    eyelids,
-    brows: { left: dummyBrowL, right: dummyBrowR },
-    mouthGroup: dummyMouth,
-    baseTorsoRotX,
-    baseHeadRotX,
-    baseHeadRotY,
-    baseRightArmRot: rightArmPivot.rotation.clone(),
-    baseLeftArmRot: leftArmPivot.rotation.clone(),
-    setExpression,
-    setBlink,
-    dispose: () => {
-      disposables.forEach((d) => d.dispose());
+    rig,
+    updateMixer: (dt: number) => {
+      if (mixer) {
+        mixer.update(dt);
+      }
     },
   };
 }
 
-export function buildStudents(maxAnisotropy = 8): {
-  player: StudentRig;
-  opponent: StudentRig;
-  dispose: () => void;
-} {
-  const player = buildStudent({
-    role: 'player',
-    skinBase: '#c68a62',
-    shirtTint: 0xffffff,
-    withFullTie: false,
-    seed: 113,
-    maxAnisotropy,
-  });
-  // Seated behind-left of hero walnut desk matching over-the-shoulder reference framing!
-  player.group.position.set(-0.72, 0.06, DESK_DEPTH / 2 + 0.34);
-  player.group.rotation.y = Math.PI - 0.28;
+export function buildStudents(optionsOrAnisotropy: BuildStudentsOptions | number = 8): StudentsBundle {
+  const opts: BuildStudentsOptions =
+    typeof optionsOrAnisotropy === 'number'
+      ? { maxAnisotropy: optionsOrAnisotropy }
+      : optionsOrAnisotropy;
 
-  const opponent = buildStudent({
-    role: 'opponent',
-    skinBase: '#cf946b',
-    shirtTint: 0xfefeff,
-    withFullTie: true,
-    seed: 229,
+  const maxAnisotropy = opts.maxAnisotropy ?? 8;
+  const isSoftwareGl = opts.isSoftwareGl ?? false;
+  const isMobile = opts.isMobile ?? false;
+
+  const progressMap = { player: 0, opponent: 0 };
+  const loadedMap = { player: false, opponent: false };
+  const errorMap: { player: string | null; opponent: string | null } = {
+    player: null,
+    opponent: null,
+  };
+  let startedOpponent = false;
+
+  const emitStatus = () => {
+    const pct = Math.round(((progressMap.player + progressMap.opponent) / 2) * 100);
+    const err = errorMap.player || errorMap.opponent;
+    const allLoaded = loadedMap.player && loadedMap.opponent;
+    opts.onStatus?.({
+      loading: !allLoaded && !err,
+      progress: allLoaded ? 100 : pct,
+      playerLoaded: loadedMap.player,
+      opponentLoaded: loadedMap.opponent,
+      error: err,
+    });
+  };
+
+  emitStatus();
+
+  // Load sequentially (player first, then opponent) to cut peak mobile decode RAM in half!
+  let opponentRef: StudentRig | null = null;
+  const startOpponentOnce = () => {
+    if (startedOpponent || !opponentRef) return;
+    startedOpponent = true;
+    opponentRef.reload();
+  };
+
+  // Player (Athletic_man.glb): foreground-left framing with unobstructed view of BOTH pens & aiming arrow!
+  const player = createStudentRig({
+    role: 'player',
+    url: PLAYER_GLB_URL,
+    position: new THREE.Vector3(-0.74, 0, 0.88),
+    rotationY: Math.PI - 0.36,
+    baseTorsoRotX: 0.12,
+    baseHeadRotX: 0.08,
+    handTargetRight: new THREE.Vector3(-0.30, HAND_DESK_Y, 0.48),
+    handTargetLeft: new THREE.Vector3(-0.82, HAND_DESK_Y, 0.46),
     maxAnisotropy,
+    isSoftwareGl,
+    isMobile,
+    deferLoad: false,
+    onProgress: (f) => {
+      progressMap.player = f;
+      emitStatus();
+    },
+    onLoaded: (role, meta) => {
+      loadedMap.player = true;
+      progressMap.player = 1;
+      errorMap.player = null;
+      emitStatus();
+      opts.onLoaded?.(role, meta);
+      startOpponentOnce();
+    },
+    onError: (role, msg) => {
+      errorMap.player = msg;
+      emitStatus();
+      opts.onError?.(role, msg);
+      startOpponentOnce();
+    },
   });
-  // Seated opposite slightly right-of-center matching reference composition!
-  opponent.group.position.set(0.32, DESK_TOP_Y - 0.71, -DESK_DEPTH / 2 - 0.36);
-  opponent.group.rotation.y = -0.15;
+
+  // Opponent (Athletic_man_1.glb): directly opposite player, chin up so eyes & expressions show cleanly under the cap!
+  const opponent = createStudentRig({
+    role: 'opponent',
+    url: OPPONENT_GLB_URL,
+    position: new THREE.Vector3(0.24, 0, -0.88),
+    rotationY: -0.14,
+    baseTorsoRotX: 0.06,
+    baseHeadRotX: -0.06,
+    handTargetRight: new THREE.Vector3(0.08, HAND_DESK_Y, -0.44),
+    handTargetLeft: new THREE.Vector3(0.42, HAND_DESK_Y, -0.44),
+    maxAnisotropy,
+    isSoftwareGl,
+    isMobile,
+    deferLoad: true,
+    onProgress: (f) => {
+      progressMap.opponent = f;
+      emitStatus();
+    },
+    onLoaded: (role, meta) => {
+      loadedMap.opponent = true;
+      progressMap.opponent = 1;
+      errorMap.opponent = null;
+      emitStatus();
+      opts.onLoaded?.(role, meta);
+    },
+    onError: (role, msg) => {
+      errorMap.opponent = msg;
+      emitStatus();
+      opts.onError?.(role, msg);
+    },
+  });
+  opponentRef = opponent.rig;
 
   return {
-    player,
-    opponent,
+    player: player.rig,
+    opponent: opponent.rig,
+    update: (dt: number) => {
+      player.updateMixer(dt);
+      opponent.updateMixer(dt);
+    },
+    retry: () => {
+      startedOpponent = false;
+      progressMap.player = 0;
+      progressMap.opponent = 0;
+      loadedMap.player = false;
+      loadedMap.opponent = false;
+      errorMap.player = null;
+      errorMap.opponent = null;
+      emitStatus();
+      player.rig.reload();
+    },
     dispose: () => {
-      player.dispose();
-      opponent.dispose();
+      player.rig.dispose();
+      opponent.rig.dispose();
     },
   };
 }
