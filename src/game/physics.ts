@@ -145,10 +145,16 @@ function closestPointsOnSegments2D(
  * tunnel-free collisions on the wooden desk surface.
  * Structured cleanly so Rapier 3D can swap in seamlessly in Phase 3.
  */
+export interface PhysicsTuning {
+  playerLinearDragScale?: number;
+  playerAngularDragScale?: number;
+}
+
 export function stepDeskPhysics(
   a: PenBody,
   b: PenBody,
-  dt: number
+  dt: number,
+  tuning?: PhysicsTuning
 ): PhysicsStepEvents {
   const events: PhysicsStepEvents = {
     collided: false,
@@ -171,10 +177,13 @@ export function stepDeskPhysics(
         p.z += p.vz * h;
         p.angle += p.omega * h;
 
+        const linScale = p.id === 'player' ? (tuning?.playerLinearDragScale ?? 1) : 1;
+        const angScale = p.id === 'player' ? (tuning?.playerAngularDragScale ?? 1) : 1;
+
         // Smooth desk Coulomb + viscous friction
         const speed = Math.hypot(p.vx, p.vz);
         if (speed > 0.002) {
-          const decel = Math.min(speed, (0.58 + speed * LINEAR_DRAG) * h);
+          const decel = Math.min(speed, (0.58 + speed * LINEAR_DRAG) * linScale * h);
           const scale = (speed - decel) / speed;
           p.vx *= scale;
           p.vz *= scale;
@@ -185,7 +194,7 @@ export function stepDeskPhysics(
 
         const angSpeed = Math.abs(p.omega);
         if (angSpeed > 0.02) {
-          const angDecel = Math.min(angSpeed, (1.4 + angSpeed * ANGULAR_DRAG) * h);
+          const angDecel = Math.min(angSpeed, (1.4 + angSpeed * ANGULAR_DRAG) * angScale * h);
           p.omega -= Math.sign(p.omega) * angDecel;
         } else {
           p.omega = 0;

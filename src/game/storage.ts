@@ -13,6 +13,7 @@ export const DEFAULT_SAVE: SaveData = {
   // Start with the sleek black Parker pen matching Image 1 hero desk composition
   selectedPen: 'parker',
   ownedPens: ['classic', 'rexin', 'parker'],
+  penUpgrades: {},
   unlockedDragons: ['fire'],
   claimedEggLevels: [],
   availableEggs: 1,
@@ -78,6 +79,10 @@ export function loadSaveData(): SaveData {
       ownedPens: Array.isArray(parsed.ownedPens) && parsed.ownedPens.length > 0
         ? parsed.ownedPens
         : [...DEFAULT_SAVE.ownedPens],
+      penUpgrades:
+        parsed.penUpgrades && typeof parsed.penUpgrades === 'object' && !Array.isArray(parsed.penUpgrades)
+          ? parsed.penUpgrades
+          : {},
       unlockedDragons: Array.isArray(parsed.unlockedDragons)
         ? parsed.unlockedDragons
         : [...DEFAULT_SAVE.unlockedDragons],

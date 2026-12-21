@@ -282,71 +282,146 @@ export function DragBackIcon({ size = 58 }: { size?: number }) {
   );
 }
 
-/** Crisp horizontal SVG preview of any of the 12 pens from Image 2 */
+/** Crisp horizontal SVG preview of all 32 pens (12 classic + 20 exclusive) */
 export function PenPreviewSvg({ pen }: { pen: PenSpec }) {
   return (
-    <svg viewBox="0 0 180 42" className="w-full h-10" aria-label={pen.name}>
+    <svg viewBox="0 0 180 46" className="w-full h-11" aria-label={pen.name}>
+      {/* Background energy accents behind silhouette */}
+      {pen.style === 'phoenix' && (
+        <g fill="#facc15" stroke="#ea580c" strokeWidth="1">
+          <path d="M90,23 C72,6 48,4 36,12 L52,18 L40,21 L64,23 Z" />
+          <path d="M90,23 C72,40 48,42 36,34 L52,28 L40,25 L64,23 Z" />
+        </g>
+      )}
+      {pen.style === 'superman_hero' && (
+        <path d="M62,15 L14,5 L22,23 L14,41 L62,31 Z" fill="#dc2626" stroke="#7f1d1d" strokeWidth="1" />
+      )}
+      {pen.style === 'galaxy' && (
+        <ellipse cx="90" cy="23" rx="34" ry="12" transform="rotate(-18 90 23)" fill="none" stroke="#c084fc" strokeWidth="2.4" opacity="0.9" />
+      )}
+      {pen.style === 'rainbow' && (
+        <ellipse cx="90" cy="23" rx="30" ry="14" transform="rotate(14 90 23)" fill="none" stroke="#38bdf8" strokeWidth="2.2" opacity="0.85" />
+      )}
+
       {/* Barrel */}
       <rect
         x="38"
-        y="14"
+        y="16"
         width="88"
         height="14"
-        rx="4"
+        rx={pen.style === 'ice_storm' || pen.style === 'lamborghini' ? 1 : 4}
         fill={pen.bodyColor}
-        opacity={pen.transparentBody ? 0.72 : 1}
-        stroke="rgba(255,255,255,0.35)"
+        opacity={pen.transparentBody ? 0.78 : 1}
+        stroke="rgba(255,255,255,0.4)"
         strokeWidth="1"
       />
       {/* Inner ink tube if transparent */}
       {pen.transparentBody && pen.inkColor && (
-        <rect x="34" y="19" width="96" height="4" rx="2" fill={pen.inkColor} />
+        <rect x="34" y="21" width="96" height="4" rx="2" fill={pen.inkColor} />
       )}
       {/* Grip */}
-      <rect x="116" y="13.5" width="24" height="15" rx="3" fill={pen.gripColor} />
+      <rect x="116" y="15.5" width="24" height="15" rx="3" fill={pen.gripColor} />
       {/* Nose cone */}
-      <polygon points="140,14 166,21 140,28" fill={pen.tipColor} />
-      <circle cx="166" cy="21" r="2" fill="#e2e8f0" />
+      <polygon points="140,16 166,23 140,30" fill={pen.tipColor} />
+      <circle cx="166" cy="23" r="2" fill="#e2e8f0" />
       {/* Cap */}
-      <rect x="14" y="12.5" width="38" height="17" rx="5" fill={pen.capColor} />
-      {/* Pocket Clip */}
-      <rect x="18" y="9" width="28" height="4" rx="2" fill={pen.clipColor} />
+      <rect x="14" y="14.5" width="38" height="17" rx="5" fill={pen.capColor} />
+      {/* Pocket Clip / GT Spoilers */}
+      {pen.style === 'ferrari' || pen.style === 'lamborghini' ? (
+        <rect x="16" y="8" width="20" height="5" rx="1" fill="#18181b" stroke="#facc15" strokeWidth="0.6" />
+      ) : (
+        <rect x="18" y="11" width="28" height="4" rx="2" fill={pen.clipColor} />
+      )}
       {/* Center accent ring */}
-      <rect x="51" y="12.5" width="5" height="17" fill={pen.accentColor} />
-      {/* Special decorations */}
+      <rect x="51" y="14.5" width="5" height="17" fill={pen.accentColor} />
+
+      {/* Classic 12 decorations */}
       {pen.style === 'cello' && (
-        <text x="84" y="24.5" textAnchor="middle" fontSize="9.5" fontWeight="800" fill="#ffffff" fontFamily="sans-serif">
+        <text x="84" y="26.5" textAnchor="middle" fontSize="9.5" fontWeight="800" fill="#ffffff" fontFamily="sans-serif">
           cello
         </text>
       )}
-      {pen.style === 'superman' && (
-        <polygon points="82,15 92,21 82,27 72,21" fill="#facc15" stroke="#dc2626" strokeWidth="1.5" />
+      {(pen.style === 'superman' || pen.style === 'superman_hero') && (
+        <polygon points="82,17 92,23 82,29 72,23" fill="#facc15" stroke="#dc2626" strokeWidth="1.5" />
       )}
-      {pen.style === 'spider' && (
+      {(pen.style === 'spider' || pen.style === 'spider_hero') && (
         <g>
-          <ellipse cx="32" cy="18.5" rx="4" ry="2.2" fill="#fff" stroke="#111" strokeWidth="0.9" />
-          <ellipse cx="32" cy="23.5" rx="4" ry="2.2" fill="#fff" stroke="#111" strokeWidth="0.9" />
+          <ellipse cx="32" cy="20.5" rx="4" ry="2.2" fill="#fff" stroke="#111" strokeWidth="0.9" />
+          <ellipse cx="32" cy="25.5" rx="4" ry="2.2" fill="#fff" stroke="#111" strokeWidth="0.9" />
         </g>
       )}
-      {pen.style === 'lambo' && (
-        <polygon points="44,16 50,18 48,25 44,27 40,25 38,18" fill="#eab308" stroke="#111" strokeWidth="0.8" />
+      {(pen.style === 'lambo' || pen.style === 'lamborghini') && (
+        <polygon points="82,17 89,19.5 87,26.5 82,29 77,26.5 75,19.5" fill="#eab308" stroke="#111" strokeWidth="0.9" />
+      )}
+      {pen.style === 'ferrari' && (
+        <polygon points="82,16.5 89,16.5 88,26 82,29 76,26 75,16.5" fill="#facc15" stroke="#111" strokeWidth="0.8" />
       )}
       {pen.style === 'nike' && (
-        <path d="M74,23 Q80,26 98,17" fill="none" stroke="#111827" strokeWidth="2.8" strokeLinecap="round" />
+        <path d="M74,25 Q80,28 98,19" fill="none" stroke="#111827" strokeWidth="2.8" strokeLinecap="round" />
+      )}
+
+      {/* Exclusive 20 signature silhouettes */}
+      {(pen.style === 'dragon_fire' || pen.style === 'ultimate_dragon') && (
+        <g>
+          <path d="M40,14 Q62,36 86,14 Q108,36 128,16" fill="none" stroke="#facc15" strokeWidth="3.5" strokeLinecap="round" />
+          <polygon points="18,12 6,16 14,24 26,20" fill={pen.style === 'ultimate_dragon' ? '#fde047' : '#f97316'} stroke="#7c2d12" strokeWidth="0.8" />
+        </g>
+      )}
+      {pen.style === 'ice_storm' && (
+        <g fill="#bae6fd" stroke="#0284c7" strokeWidth="0.8">
+          <polygon points="18,15 4,23 18,31" />
+          <polygon points="64,16 74,7 80,16" />
+          <polygon points="94,30 104,39 110,30" />
+        </g>
+      )}
+      {pen.style === 'thunder_bolt' && (
+        <path d="M58,12 L74,24 L66,24 L92,35 L84,21 L94,21 L72,11" fill="#7dd3fc" stroke="#fef08a" strokeWidth="0.7" />
+      )}
+      {pen.style === 'diamond' && (
+        <polygon points="16,13 4,23 16,33 24,23" fill="#e0f2fe" stroke="#38bdf8" strokeWidth="1.2" />
+      )}
+      {pen.style === 'shadow_ninja' && (
+        <g>
+          <rect x="24" y="14.5" width="12" height="17" fill="#dc2626" />
+          <polygon points="104,6 107,13 114,16 107,19 104,26 101,19 94,16 101,13" fill="#cbd5e1" stroke="#0f172a" strokeWidth="0.6" />
+        </g>
+      )}
+      {pen.style === 'samurai' && (
+        <rect x="52" y="9" width="6" height="28" rx="2" fill="#facc15" stroke="#78350f" strokeWidth="0.8" />
+      )}
+      {pen.style === 'neon_laser' && (
+        <g fill="none" strokeWidth="3">
+          <line x1="60" y1="14" x2="60" y2="32" stroke="#e879f9" />
+          <line x1="92" y1="14" x2="92" y2="32" stroke="#06b6d4" />
+          <line x1="120" y1="14" x2="120" y2="32" stroke="#e879f9" />
+        </g>
+      )}
+      {pen.style === 'aqua_wave' && (
+        <path d="M40,26 Q60,10 80,26 T120,26" fill="none" stroke="#a5f3fc" strokeWidth="2.8" strokeLinecap="round" />
+      )}
+      {pen.style === 'toxic_green' && (
+        <g>
+          <rect x="58" y="16" width="46" height="14" fill="#84cc16" />
+          <circle cx="81" cy="23" r="4.5" fill="#09090b" />
+          <circle cx="81" cy="23" r="1.8" fill="#84cc16" />
+        </g>
+      )}
+      {pen.style === 'cyber_x' && (
+        <polygon points="82,16 90,20 90,26 82,30 74,26 74,20" fill="#06b6d4" stroke="#a5f3fc" strokeWidth="1" />
       )}
       {pen.topper === 'bunny' && (
         <g>
-          <circle cx="14" cy="21" r="8" fill="#ffffff" />
-          <ellipse cx="7" cy="16" rx="6" ry="2.4" fill="#ffffff" />
-          <ellipse cx="7" cy="26" rx="6" ry="2.4" fill="#ffffff" />
-          <ellipse cx="7" cy="16" rx="4" ry="1.2" fill="#f9a8d4" />
-          <ellipse cx="7" cy="26" rx="4" ry="1.2" fill="#f9a8d4" />
-          <circle cx="15" cy="19" r="1" fill="#18181b" />
-          <circle cx="15" cy="23" r="1" fill="#18181b" />
+          <circle cx="14" cy="23" r="8" fill="#ffffff" />
+          <ellipse cx="7" cy="18" rx="6" ry="2.4" fill="#ffffff" />
+          <ellipse cx="7" cy="28" rx="6" ry="2.4" fill="#ffffff" />
+          <ellipse cx="7" cy="18" rx="4" ry="1.2" fill="#f9a8d4" />
+          <ellipse cx="7" cy="28" rx="4" ry="1.2" fill="#f9a8d4" />
+          <circle cx="15" cy="21" r="1" fill="#18181b" />
+          <circle cx="15" cy="25" r="1" fill="#18181b" />
         </g>
       )}
-      {pen.topper === 'crown' && (
-        <path d="M16,13 L8,11 L11,17 L5,21 L11,25 L8,31 L16,29 Z" fill="#facc15" stroke="#92400e" strokeWidth="1.2" />
+      {(pen.topper === 'crown' || pen.style === 'golden_king' || pen.style === 'royal_emperor') && (
+        <path d="M16,13 L6,10 L10,18 L3,23 L10,28 L6,36 L16,33 Z" fill="#facc15" stroke="#92400e" strokeWidth="1.2" />
       )}
     </svg>
   );

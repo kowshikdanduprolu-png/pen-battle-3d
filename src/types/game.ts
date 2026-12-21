@@ -10,7 +10,68 @@ export type PenId =
   | 'spider'
   | 'lambo'
   | 'nike'
-  | 'royal';
+  | 'royal'
+  | 'dragon_fire'
+  | 'ice_storm'
+  | 'golden_king'
+  | 'galaxy'
+  | 'thunder_bolt'
+  | 'diamond'
+  | 'shadow_ninja'
+  | 'rainbow'
+  | 'lamborghini'
+  | 'ferrari'
+  | 'superman_hero'
+  | 'spider_hero'
+  | 'samurai'
+  | 'neon_laser'
+  | 'royal_emperor'
+  | 'aqua_wave'
+  | 'toxic_green'
+  | 'cyber_x'
+  | 'phoenix'
+  | 'ultimate_dragon';
+
+export type PenRarity = 'Common' | 'Rare' | 'Epic' | 'Legendary' | 'Mythical';
+
+export type PenStatKey = 'power' | 'speed' | 'accuracy' | 'stability';
+
+export interface PenStats {
+  power: number;
+  speed: number;
+  accuracy: number;
+  stability: number;
+}
+
+export interface PenUpgradeLevels {
+  power: number;
+  speed: number;
+  accuracy: number;
+  stability: number;
+}
+
+export type PenAbilityType =
+  | 'none'
+  | 'fire'
+  | 'ice'
+  | 'golden_impact'
+  | 'cosmic'
+  | 'lightning'
+  | 'crystal'
+  | 'shadow'
+  | 'rainbow'
+  | 'racing'
+  | 'speed_lines'
+  | 'heroic'
+  | 'web'
+  | 'sword'
+  | 'neon'
+  | 'royal_gold'
+  | 'water'
+  | 'toxic'
+  | 'cyber'
+  | 'phoenix_flame'
+  | 'ultimate_dragon';
 
 export type DragonId =
   | 'fire'
@@ -44,6 +105,13 @@ export interface PenSpec {
   name: string;
   price: number;
   tagline: string;
+  rarity: PenRarity;
+  baseStats: PenStats;
+  ability: PenAbilityType;
+  abilityName: string;
+  abilityColor: string;
+  trailSecondaryColor?: string;
+  isExclusive?: boolean;
   bodyColor: string;
   capColor: string;
   gripColor: string;
@@ -68,7 +136,27 @@ export interface PenSpec {
     | 'spider'
     | 'lambo'
     | 'nike'
-    | 'royal';
+    | 'royal'
+    | 'dragon_fire'
+    | 'ice_storm'
+    | 'golden_king'
+    | 'galaxy'
+    | 'thunder_bolt'
+    | 'diamond'
+    | 'shadow_ninja'
+    | 'rainbow'
+    | 'lamborghini'
+    | 'ferrari'
+    | 'superman_hero'
+    | 'spider_hero'
+    | 'samurai'
+    | 'neon_laser'
+    | 'royal_emperor'
+    | 'aqua_wave'
+    | 'toxic_green'
+    | 'cyber_x'
+    | 'phoenix'
+    | 'ultimate_dragon';
   badgeGradient: string;
 }
 
@@ -128,6 +216,7 @@ export interface SaveData {
   coins: number;
   selectedPen: PenId;
   ownedPens: PenId[];
+  penUpgrades: Partial<Record<PenId, PenUpgradeLevels>>;
   unlockedDragons: DragonId[];
   claimedEggLevels: number[];
   availableEggs: number;

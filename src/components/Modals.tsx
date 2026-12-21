@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, Lock, RotateCcw, UserPen, Volume2, VolumeX, X } from 'lucide-react';
+import { Lock, RotateCcw, UserPen, Volume2, VolumeX, X } from 'lucide-react';
 import { DRAGONS } from '../data/dragons';
 import { PENS } from '../data/pens';
 import type {
@@ -9,6 +9,7 @@ import type {
   GameMode,
   GraphicsQuality,
   PenId,
+  PenStatKey,
   SaveData,
   TrophyId,
 } from '../types/game';
@@ -16,9 +17,9 @@ import {
   CoinIcon,
   DragonEggIcon,
   GiftIcon,
-  PenPreviewSvg,
   StudentAvatar,
 } from './GameIcons';
+import { PenShopModal } from './PenShopModal';
 import { TROPHY_META, TrophyBadgeSvg } from './VictoryModal';
 
 const TROPHY_ORDER: TrophyId[] = ['bronze', 'silver', 'gold', 'diamond'];
@@ -35,6 +36,7 @@ interface ModalsProps {
   onOpenChangeName: () => void;
   onBuyPen: (penId: PenId) => void;
   onSelectPen: (penId: PenId) => void;
+  onUpgradePenStat: (penId: PenId, stat: PenStatKey) => void;
   onClaimDailyCoins: () => void;
   onClaimBonusCoins: (amount: number) => void;
   onResetAllSave: () => void;
@@ -401,84 +403,13 @@ export function GameModals(props: ModalsProps) {
 
   if (active === 'shop') {
     return (
-      <ModalFrame
-        title="Pen Collection & Shop"
-        subtitle="Buy and equip any of the 12 pens directly onto the 3D desk"
+      <PenShopModal
+        save={save}
         onClose={onClose}
-        wide
-      >
-        <div className="mb-3 flex items-center justify-between text-xs text-slate-300">
-          <span>Your Balance:</span>
-          <span className="flex items-center gap-1.5 font-extrabold tabular-nums text-amber-300 text-sm">
-            <CoinIcon size={18} />
-            {save.coins.toLocaleString()}
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 md:grid-cols-3">
-          {PENS.map((pen) => {
-            const owned = save.ownedPens.includes(pen.id);
-            const equipped = save.selectedPen === pen.id;
-            const canAfford = save.coins >= pen.price;
-            return (
-              <div
-                key={pen.id}
-                className={`flex flex-col justify-between rounded-xl border p-3 transition-colors ${
-                  equipped
-                    ? 'border-amber-300 bg-amber-500/15'
-                    : 'border-white/10 bg-slate-900/80'
-                }`}
-              >
-                <div>
-                  <div className="rounded-lg bg-gradient-to-b from-amber-100/15 to-amber-900/20 px-2 py-2">
-                    <PenPreviewSvg pen={pen} />
-                  </div>
-                  <div className="mt-2 flex items-center justify-between gap-2">
-                    <span className="text-sm font-bold text-white">{pen.name}</span>
-                    {!owned && (
-                      <span className="flex items-center gap-1 text-xs font-bold tabular-nums text-amber-300">
-                        <CoinIcon size={14} />
-                        {pen.price.toLocaleString()}
-                      </span>
-                    )}
-                  </div>
-                  <p className="mt-0.5 text-[11px] leading-snug text-slate-400">{pen.tagline}</p>
-                </div>
-
-                <div className="mt-2.5">
-                  {equipped ? (
-                    <div className="flex items-center justify-center gap-1 rounded-lg bg-emerald-600/35 py-1.5 text-xs font-bold text-emerald-200 border border-emerald-400/40">
-                      <Check className="h-3.5 w-3.5" /> Selected
-                    </div>
-                  ) : owned ? (
-                    <button
-                      onClick={() => props.onSelectPen(pen.id)}
-                      className="w-full rounded-lg bg-sky-600 py-1.5 text-xs font-bold text-white hover:bg-sky-500"
-                    >
-                      Select
-                    </button>
-                  ) : (
-                    <button
-                      onClick={() => props.onBuyPen(pen.id)}
-                      disabled={!canAfford}
-                      className={`w-full rounded-lg py-1.5 text-xs font-bold ${
-                        canAfford
-                          ? 'bg-gradient-to-b from-amber-400 to-amber-600 text-slate-950 hover:brightness-105'
-                          : 'cursor-not-allowed bg-slate-800 text-slate-500'
-                      }`}
-                    >
-                      Buy · {pen.price.toLocaleString()}
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-        <p className="mt-3 text-[11px] text-slate-400">
-          Phase 2 will expand this view with a dedicated close-up 3D rotating showcase for each pen.
-        </p>
-      </ModalFrame>
+        onBuyPen={props.onBuyPen}
+        onSelectPen={props.onSelectPen}
+        onUpgradePenStat={props.onUpgradePenStat}
+      />
     );
   }
 

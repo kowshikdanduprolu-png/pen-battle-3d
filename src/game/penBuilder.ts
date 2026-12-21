@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { PenSpec } from '../types/game';
+import { buildExclusivePenMesh } from './exclusivePenModels';
 import { createPenDecalTexture } from './textures';
 
 /** Pen physical dimensions in world units (slightly hero-scaled so they read clearly on desk!) */
@@ -8,6 +9,7 @@ export const PEN_RADIUS = 0.0155;
 
 export interface BuiltPen {
   group: THREE.Group;
+  animate?: (elapsed: number) => void;
   dispose: () => void;
 }
 
@@ -16,6 +18,10 @@ export interface BuiltPen {
  * (tip at +PEN_LENGTH/2, cap/finial at -PEN_LENGTH/2) resting centered at y = 0.
  */
 export function buildPenMesh(spec: PenSpec): BuiltPen {
+  if (spec.isExclusive) {
+    return buildExclusivePenMesh(spec);
+  }
+
   const disposables: Array<{ dispose: () => void }> = [];
   const track = <T extends { dispose: () => void }>(item: T): T => {
     disposables.push(item);

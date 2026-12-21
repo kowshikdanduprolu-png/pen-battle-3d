@@ -4,7 +4,13 @@ import { HudOverlay } from './components/HudOverlay';
 import { LoginScreen } from './components/LoginScreen';
 import { GameModals } from './components/Modals';
 import { VictoryModal } from './components/VictoryModal';
-import { getPenSpec } from './data/pens';
+import {
+  getEffectivePenStats,
+  getPenSpec,
+  getPenUpgradeLevels,
+  getUpgradeCost,
+  MAX_UPGRADE_LEVEL,
+} from './data/pens';
 import { soundEngine } from './game/audio';
 import { PenBattleEngine } from './game/gameEngine';
 import { loadSaveData, persistSaveData, resetSaveData } from './game/storage';
@@ -13,6 +19,7 @@ import type {
   CameraPreset,
   LiveGameState,
   PenId,
+  PenStatKey,
   SaveData,
   TrophyId,
   VictorySummary,
@@ -79,10 +86,16 @@ export default function App() {
     if (!mount) return;
 
     const initialSave = loadSaveData();
+    const initialPenSpec = getPenSpec(initialSave.selectedPen);
+    const initialPenStats = getEffectivePenStats(
+      initialPenSpec,
+      getPenUpgradeLevels(initialSave.penUpgrades, initialSave.selectedPen)
+    );
     const engine = new PenBattleEngine(
       mount,
       {
         playerPen: initialSave.selectedPen,
+        playerStats: initialPenStats,
         mode: initialSave.settings.mode,
         difficulty: initialSave.settings.difficulty,
         cameraPreset: initialSave.settings.cameraPreset,
@@ -328,25 +341,66 @@ export default function App() {
 
   const handleBuyPen = useCallback((penId: PenId) => {
     const spec = getPenSpec(penId);
-    setSave((prev) => {
-      if (prev.ownedPens.includes(penId) || prev.coins < spec.price) return prev;
-      soundEngine.playCoin();
-      engineRef.current?.setPlayerPen(penId);
+    const prev = saveRef.current;
+    if (prev.ownedPens.includes(penId) || prev.coins < spec.price) return;
+    soundEngine.playCoin();
+    const stats = getEffectivePenStats(spec, getPenUpgradeLevels(prev.penUpgrades, penId));
+    engineRef.current?.setPlayerPen(penId, stats);
+    setSave((current) => {
+      if (current.ownedPens.includes(penId) || current.coins < spec.price) return current;
       return {
-        ...prev,
-        coins: prev.coins - spec.price,
-        ownedPens: [...prev.ownedPens, penId],
+        ...current,
+        coins: current.coins - spec.price,
+        ownedPens: [...current.ownedPens, penId],
         selectedPen: penId,
       };
     });
   }, []);
 
   const handleSelectPen = useCallback((penId: PenId) => {
+    const prev = saveRef.current;
+    if (!prev.ownedPens.includes(penId)) return;
     soundEngine.playClick();
-    setSave((prev) => {
-      if (!prev.ownedPens.includes(penId)) return prev;
-      engineRef.current?.setPlayerPen(penId);
-      return { ...prev, selectedPen: penId };
+    const spec = getPenSpec(penId);
+    const stats = getEffectivePenStats(spec, getPenUpgradeLevels(prev.penUpgrades, penId));
+    engineRef.current?.setPlayerPen(penId, stats);
+    setSave((current) => ({ ...current, selectedPen: penId }));
+  }, []);
+
+  const handleUpgradePenStat = useCallback((penId: PenId, stat: PenStatKey) => {
+    const prev = saveRef.current;
+    if (!prev.ownedPens.includes(penId)) return;
+    const spec = getPenSpec(penId);
+    const curUpgrades = getPenUpgradeLevels(prev.penUpgrades, penId);
+    const curLv = curUpgrades[stat];
+    if (curLv >= MAX_UPGRADE_LEVEL) return;
+    const cost = getUpgradeCost(spec, stat, curLv);
+    if (prev.coins < cost) return;
+
+    const nextUpgrades = { ...curUpgrades, [stat]: curLv + 1 };
+    soundEngine.playScore();
+
+    if (prev.selectedPen === penId) {
+      engineRef.current?.setPlayerPenStats(getEffectivePenStats(spec, nextUpgrades));
+    }
+
+    setSave((current) => {
+      const liveUp = getPenUpgradeLevels(current.penUpgrades, penId);
+      const liveLv = liveUp[stat];
+      if (!current.ownedPens.includes(penId) || liveLv >= MAX_UPGRADE_LEVEL) return current;
+      const liveCost = getUpgradeCost(spec, stat, liveLv);
+      if (current.coins < liveCost) return current;
+      return {
+        ...current,
+        coins: current.coins - liveCost,
+        penUpgrades: {
+          ...current.penUpgrades,
+          [penId]: {
+            ...liveUp,
+            [stat]: liveLv + 1,
+          },
+        },
+      };
     });
   }, []);
 
@@ -376,7 +430,9 @@ export default function App() {
     rewardedBattleIdsRef.current.clear();
     setVictory(null);
     setSave(fresh);
-    engineRef.current?.setPlayerPen(fresh.selectedPen);
+    const freshSpec = getPenSpec(fresh.selectedPen);
+    engineRef.current?.setPlayerPen(fresh.selectedPen, freshSpec.baseStats);
+    engineRef.current?.setPlayerPenStats(freshSpec.baseStats);
     engineRef.current?.updateSettings({
       mode: fresh.settings.mode,
       difficulty: fresh.settings.difficulty,
@@ -454,6 +510,7 @@ export default function App() {
         onOpenChangeName={handleOpenChangeName}
         onBuyPen={handleBuyPen}
         onSelectPen={handleSelectPen}
+        onUpgradePenStat={handleUpgradePenStat}
         onClaimDailyCoins={handleClaimDailyCoins}
         onClaimBonusCoins={handleClaimBonusCoins}
         onResetAllSave={handleResetAllSave}

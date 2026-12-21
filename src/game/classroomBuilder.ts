@@ -436,33 +436,109 @@ export function buildClassroom(maxAnisotropy: number, isSoftwareGl: boolean): Cl
       metalness: 0.05,
     })
   );
-  const bagBody = new THREE.Mesh(track(new THREE.BoxGeometry(0.36, 0.44, 0.2)), bagMat);
-  bagBody.position.y = 0.22;
-  const bagTop = new THREE.Mesh(track(new THREE.CylinderGeometry(0.18, 0.18, 0.2, 16, 1, false, 0, Math.PI)), bagMat);
-  bagTop.rotation.x = Math.PI / 2;
-  bagTop.rotation.z = Math.PI / 2;
-  bagTop.rotation.order = 'YXZ';
-  bagTop.rotation.set(Math.PI / 2, Math.PI / 2, 0);
-  bagTop.position.set(0, 0.44, 0);
-  const bagPocket = new THREE.Mesh(track(new THREE.BoxGeometry(0.28, 0.24, 0.07)), bagFrontMat);
-  bagPocket.position.set(0, 0.18, 0.115);
-  const strapGeo = track(new THREE.BoxGeometry(0.06, 0.34, 0.03));
-  const sL = new THREE.Mesh(strapGeo, bagMat);
-  sL.position.set(-0.09, 0.24, -0.11);
-  const sR = sL.clone();
-  sR.position.x = 0.09;
-  bagGroup.add(bagBody, bagPocket, sL, sR);
-  // Dome top properly oriented along Z
-  const dome = new THREE.Mesh(
-    track(new THREE.SphereGeometry(0.18, 16, 12, 0, Math.PI * 2, 0, Math.PI / 2)),
-    bagMat
-  );
-  dome.scale.set(1, 0.65, 0.56);
-  dome.position.set(0, 0.42, 0);
-  bagGroup.add(dome);
+  const zipMat = track(new THREE.MeshStandardMaterial({ color: 0x8b95a5, roughness: 0.35, metalness: 0.72 }));
+
+  const addBagDetails = (
+    target: THREE.Group,
+    primaryMat: THREE.Material,
+    frontMat: THREE.Material
+  ) => {
+    const body = new THREE.Mesh(track(new THREE.BoxGeometry(0.36, 0.44, 0.2)), primaryMat);
+    body.position.y = 0.22;
+    body.castShadow = !isSoftwareGl;
+    const pocket = new THREE.Mesh(track(new THREE.BoxGeometry(0.28, 0.24, 0.075)), frontMat);
+    pocket.position.set(0, 0.18, 0.115);
+    const dome = new THREE.Mesh(
+      track(new THREE.SphereGeometry(0.18, 16, 12, 0, Math.PI * 2, 0, Math.PI / 2)),
+      primaryMat
+    );
+    dome.scale.set(1, 0.65, 0.56);
+    dome.position.set(0, 0.42, 0);
+    // Zipper strip across front pocket
+    const zip = new THREE.Mesh(track(new THREE.BoxGeometry(0.24, 0.012, 0.012)), zipMat);
+    zip.position.set(0, 0.265, 0.155);
+    // Top carry loop handle
+    const handle = new THREE.Mesh(track(new THREE.TorusGeometry(0.055, 0.012, 6, 14, Math.PI)), primaryMat);
+    handle.position.set(0, 0.515, -0.02);
+    // Shoulder straps on back
+    const strapGeo = track(new THREE.BoxGeometry(0.058, 0.34, 0.028));
+    const sL = new THREE.Mesh(strapGeo, primaryMat);
+    sL.position.set(-0.09, 0.24, -0.11);
+    const sR = sL.clone();
+    sR.position.x = 0.09;
+    target.add(body, pocket, dome, zip, handle, sL, sR);
+  };
+
+  addBagDetails(bagGroup, bagMat, bagFrontMat);
   bagGroup.position.set(1.92, 0.74, -2.35);
   bagGroup.rotation.y = -0.35;
   group.add(bagGroup);
+
+  // Secondary blue school backpack on background desk left of chalkboard (matches reference!)
+  const blueBagGroup = new THREE.Group();
+  const blueBagMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x1e3f7a,
+      roughness: 0.84,
+      metalness: 0.04,
+    })
+  );
+  const blueBagAccent = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x173161,
+      roughness: 0.8,
+      metalness: 0.05,
+    })
+  );
+  addBagDetails(blueBagGroup, blueBagMat, blueBagAccent);
+  blueBagGroup.scale.setScalar(0.95);
+  blueBagGroup.position.set(-0.62, 0.74, -2.92);
+  blueBagGroup.rotation.y = 0.16;
+  group.add(blueBagGroup);
+
+  // Blue & cream school notebooks / textbooks resting on background desks for realism
+  const nbPageMat = track(new THREE.MeshStandardMaterial({ color: 0xf4f1e6, roughness: 0.92 }));
+  const nbCovers = [0x2462b8, 0x1c4a8e, 0xa83232, 0x2f7556];
+  const placeNotebookStack = (
+    nx: number,
+    ny: number,
+    nz: number,
+    rotY: number,
+    count: number
+  ) => {
+    for (let i = 0; i < count; i++) {
+      const nb = new THREE.Group();
+      const coverMat = track(
+        new THREE.MeshStandardMaterial({
+          color: nbCovers[(i + Math.round(Math.abs(nx * 3))) % nbCovers.length],
+          roughness: 0.62,
+        })
+      );
+      const pages = new THREE.Mesh(track(new THREE.BoxGeometry(0.24, 0.018, 0.18)), nbPageMat);
+      const topC = new THREE.Mesh(track(new THREE.BoxGeometry(0.25, 0.005, 0.19)), coverMat);
+      topC.position.y = 0.011;
+      const botC = topC.clone();
+      botC.position.y = -0.011;
+      const spine = new THREE.Mesh(track(new THREE.BoxGeometry(0.008, 0.025, 0.19)), coverMat);
+      spine.position.x = -0.123;
+      nb.add(pages, topC, botC, spine);
+      nb.position.set(nx + (i % 2) * 0.015, ny + i * 0.027, nz);
+      nb.rotation.y = rotY + (i % 2 === 0 ? 0.05 : -0.08);
+      group.add(nb);
+    }
+  };
+  placeNotebookStack(2.26, 0.752, -0.96, -0.18, 2);
+  placeNotebookStack(-2.4, 0.752, -1.62, 0.22, 2);
+  placeNotebookStack(1.58, 0.752, -2.42, 0.12, 1);
+
+  // Subtle grounded contact shadow beneath opponent's bench
+  const oppSeatShadow = new THREE.Mesh(
+    track(new THREE.PlaneGeometry(1.7, 0.65)),
+    track(new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, depthWrite: false, opacity: 0.35 }))
+  );
+  oppSeatShadow.rotation.x = -Math.PI / 2;
+  oppSeatShadow.position.set(0.35, 0.006, -1.16);
+  group.add(oppSeatShadow);
 
   // Blue classroom globe on wooden stand (far right matching Image 1!)
   const globeGroup = new THREE.Group();
